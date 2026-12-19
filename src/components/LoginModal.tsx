@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { findRole } from '../utils/rbac';
@@ -13,9 +13,12 @@ import {
   CheckCircle2,
   AlertCircle,
   X,
-  Shield,
+  ShieldCheck,
   LogOut,
   Loader2,
+  Eye,
+  EyeOff,
+  ArrowRight,
 } from 'lucide-react';
 
 interface LoginModalProps {
@@ -25,13 +28,23 @@ interface LoginModalProps {
 
 export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
   const { roles, currentUser, login, logout } = useApp();
-  const { t, tRole } = useI18n();
+  const { t, tRole, dir } = useI18n();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -43,6 +56,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
     .slice(0, 2)
     .join('')
     .toUpperCase();
+  const logoSrc = `${import.meta.env.BASE_URL}assets/aistudio/devnappLogo_10b7b539.jpg`;
 
   const handleCredentialsLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -86,60 +100,65 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
   };
 
   return (
-    <div className="ios-sheet-backdrop fixed inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
-      <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-md w-full max-h-[92vh] flex flex-col overflow-hidden">
-        {/* Header with DEVNAPP Branding */}
-        <div className="bg-[#0B1733] p-4 sm:p-5 text-[#F4F8FD] flex items-center justify-between gap-2 border-b border-[#1E3566] shrink-0">
-          <div className="flex items-center gap-3">
+    <div
+      dir={dir}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className="fixed inset-0 bg-[#0B1733]/50 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-50"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="login-modal-title"
+    >
+      <div className="bg-[#F7FAFE] border border-[#D4E0F0] rounded-t-[28px] sm:rounded-[24px] max-w-[440px] w-full max-h-[92dvh] flex flex-col overflow-hidden shadow-[0_24px_64px_-16px_rgba(6,14,32,0.4)]">
+        {/* Mobile grab handle */}
+        <div className="sm:hidden pt-3 pb-1 flex justify-center bg-white">
+          <div className="w-10 h-1 rounded-full bg-[#C9D8EB]" aria-hidden="true" />
+        </div>
+
+        {/* Clean Header */}
+        <div className="bg-white px-5 sm:px-6 pt-3 sm:pt-5 pb-4 flex items-center justify-between gap-3 border-b border-[#E4ECF6] shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
             <img
-              src="/assets/aistudio/devnappLogo_10b7b539.jpg"
+              src={logoSrc}
               alt="DEVNAPP SARL"
-              className="w-10 h-10 rounded-[13px] object-cover border border-[#38BDF8]/40 shadow-sm shadow-[#0EA5E9]/25"
+              referrerPolicy="no-referrer"
+              className="w-10 h-10 rounded-xl object-cover ring-1 ring-[#D4E0F0] shrink-0"
             />
-            <div>
-              <div className="text-sm font-bold tracking-wide flex items-center gap-1.5">
-                <span className="bg-gradient-to-r from-[#7DD3FC] via-[#BAE6FD] to-[#38BDF8] bg-clip-text text-transparent">
-                  {t('login.title')}
-                </span>
-                <span className="text-[10px] bg-[#10224A] text-[#7DD3FC] border border-[#1E3566] px-1.5 py-0.5 rounded-md font-mono font-bold">
-                  AUTH
-                </span>
-              </div>
-              <div className="text-xs text-[#9DB3D8] mt-0.5">{t('login.subtitle')}</div>
+            <div className="min-w-0">
+              <h2 id="login-modal-title" className="text-base font-semibold text-[#0B1733] truncate">
+                {t('login.title')}
+              </h2>
+              <p className="text-xs text-[#5B7092] truncate">{t('login.subtitle')}</p>
             </div>
           </div>
+
           <button
             type="button"
             onClick={onClose}
             aria-label={t('common.close')}
-            className="w-8 h-8 rounded-full bg-[#132550] hover:bg-[#1B336B] flex items-center justify-center text-[#9DB3D8] hover:text-[#F4F8FD] transition-all active:scale-[0.93]"
+            className="w-10 h-10 rounded-xl hover:bg-[#EDF3FA] flex items-center justify-center text-[#5B7092] hover:text-[#0B1733] transition-colors shrink-0 cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto flex-1">
-          {/* Active Session Summary */}
-          <div className="p-3.5 rounded-[18px] bg-[#DFF0FC] border border-[#A5D3F3] flex items-center justify-between gap-3">
+        <div className="px-5 sm:px-6 py-5 space-y-5 overflow-y-auto flex-1">
+          {/* Active Session Row (unboxed metadata, hairline bottom divider) */}
+          <div className="pb-5 border-b border-[#E4ECF6] flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-10 h-10 rounded-[13px] bg-gradient-to-b from-[#0EA5E9] to-[#0284C7] text-[#F4F8FD] flex items-center justify-center font-bold text-xs shrink-0 shadow-xs">
+              <div className="w-11 h-11 rounded-xl bg-[#0B1733] text-white flex items-center justify-center font-semibold text-sm shrink-0">
                 {initials || 'U'}
               </div>
               <div className="min-w-0">
-                <div className="font-semibold text-xs text-[#0D1B38] truncate">
+                <div className="text-sm font-semibold text-[#0B1733] truncate">
                   {currentUser.name}
                 </div>
-                <div className="text-[11px] font-mono text-[#035388] truncate">
-                  {currentUser.email}
-                </div>
-                <div className="mt-1">
-                  <span
-                    className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-sm border uppercase ${
-                      activeRole?.badgeColor || 'bg-[#E2EAF5] text-[#1E355E] border-[#B8CAE2]'
-                    }`}
-                  >
-                    <Shield className="w-2.5 h-2.5" />
-                    <span>{tRole(activeRole?.key || currentUser.role, activeRole?.name || currentUser.role)}</span>
+                <div className="text-xs text-[#5B7092] truncate">
+                  <span>{currentUser.email}</span>
+                  <span className="mx-1.5" aria-hidden="true">·</span>
+                  <span className="font-medium text-[#0284C7]">
+                    {tRole(activeRole?.key || currentUser.role, activeRole?.name || currentUser.role)}
                   </span>
                 </div>
               </div>
@@ -149,7 +168,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
               type="button"
               disabled={submitting}
               onClick={handleLogout}
-              className="px-3 py-2 bg-[#FCE8EC] hover:bg-[#F8D3DB] border border-[#F3BCC8] text-[#9F1239] rounded-[12px] text-[11px] font-semibold flex items-center gap-1.5 shrink-0 transition-all active:scale-[0.96] disabled:opacity-60"
+              className="min-h-[40px] px-3.5 rounded-xl bg-[#FDF2F4] hover:bg-[#FBE4E9] border border-[#F2C6D0] text-[#9F1239] text-xs font-semibold flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" />
               <span>{t('auth.logoutBtn')}</span>
@@ -157,80 +176,108 @@ export const LoginModal: React.FC<LoginModalProps> = ({ isOpen, onClose }) => {
           </div>
 
           {errorMsg && (
-            <div className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[14px] text-xs flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 text-[#9F1239] shrink-0" />
+            <div
+              role="alert"
+              className="p-3.5 bg-[#FDF2F4] border border-[#F2C6D0] text-[#9F1239] rounded-xl text-[13px] flex items-start gap-2.5"
+            >
+              <AlertCircle className="w-4 h-4 text-[#9F1239] shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
             </div>
           )}
 
           {successMsg && (
-            <div className="p-3 bg-[#DCF4E8] border border-[#A7DFC3] text-[#0E6245] rounded-[14px] text-xs flex items-center gap-2">
+            <div className="p-3.5 bg-[#EDF9F3] border border-[#B7E4CB] text-[#0E6245] rounded-xl text-[13px] flex items-center gap-2.5">
               <CheckCircle2 className="w-4 h-4 text-[#0E6245] shrink-0" />
               <span>{successMsg}</span>
             </div>
           )}
 
-          {/* Switch Account via Server-Verified Credentials */}
-          <form onSubmit={handleCredentialsLogin} className="space-y-3.5 text-xs pt-1 border-t border-[#DCE6F3]">
-            <div className="font-semibold text-[#0D1B38] pt-2">
+          {/* Switch Account Form */}
+          <form onSubmit={handleCredentialsLogin} className="space-y-4">
+            <h3 className="text-sm font-semibold text-[#0B1733]">
               {t('auth.switchAccountTitle')}
-            </div>
+            </h3>
 
             <div>
-              <label className="block text-[#273B63] font-medium mb-1 flex items-center gap-1.5">
-                <Mail className="w-3.5 h-3.5 text-[#546A8E]" />
-                <span>{t('login.emailLabel')}</span>
-              </label>
-              <input
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder={t('login.emailPlaceholder')}
-                className="ios-input w-full p-2.5 font-mono"
-                autoComplete="username"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[#273B63] font-medium mb-1 flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-[#546A8E]" />
-                <span>{t('login.passwordLabel')}</span>
-              </label>
-              <input
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={t('login.passwordPlaceholder')}
-                className="ios-input w-full p-2.5 font-mono"
-                autoComplete="current-password"
-              />
-            </div>
-
-            <div className="pt-1">
-              <button
-                type="submit"
-                disabled={submitting}
-                className="ios-btn-primary w-full py-2.5 px-4 min-h-[42px] flex items-center justify-center gap-2 disabled:opacity-60"
+              <label
+                htmlFor="modal-login-email"
+                className="block text-[13px] font-medium text-[#1E3357] mb-1.5"
               >
-                {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
-                <span>{t('login.submit')}</span>
-              </button>
+                {t('login.emailLabel')}
+              </label>
+              <div className="relative">
+                <Mail className="w-4 h-4 text-[#647B9E] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="modal-login-email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder={t('login.emailPlaceholder')}
+                  autoComplete="username"
+                  inputMode="email"
+                  className="w-full h-12 ps-10 pe-4 rounded-xl bg-white border border-[#C9D8EB] text-base sm:text-sm text-[#0D1B38] placeholder:text-[#7E92B0] transition-colors focus:outline-none focus:border-[#0284C7] focus:ring-4 focus:ring-[#0284C7]/12"
+                />
+              </div>
             </div>
+
+            <div>
+              <label
+                htmlFor="modal-login-password"
+                className="block text-[13px] font-medium text-[#1E3357] mb-1.5"
+              >
+                {t('login.passwordLabel')}
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-[#647B9E] absolute start-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  id="modal-login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={t('login.passwordPlaceholder')}
+                  autoComplete="current-password"
+                  className="w-full h-12 ps-10 pe-12 rounded-xl bg-white border border-[#C9D8EB] text-base sm:text-sm text-[#0D1B38] placeholder:text-[#7E92B0] transition-colors focus:outline-none focus:border-[#0284C7] focus:ring-4 focus:ring-[#0284C7]/12"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? t('login.hidePassword') : t('login.showPassword')}
+                  className="absolute end-1 top-1/2 -translate-y-1/2 w-10 h-10 rounded-lg flex items-center justify-center text-[#647B9E] hover:text-[#0B1733] hover:bg-[#EDF3FA] transition-colors cursor-pointer"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full h-12 px-5 rounded-xl bg-[#0284C7] hover:bg-[#0369A1] text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-[0_8px_20px_-8px_rgba(2,132,199,0.55)] transition-all active:scale-[0.985] disabled:opacity-60 cursor-pointer"
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <>
+                  <span>{t('login.submit')}</span>
+                  <ArrowRight className={`w-4 h-4 ${dir === 'rtl' ? 'rotate-180' : ''}`} />
+                </>
+              )}
+            </button>
           </form>
         </div>
 
-        {/* Footer info */}
-        <div className="bg-[#E6EEF8] px-4 sm:px-5 py-3 border-t border-[#CFDDED] text-[11px] text-[#546A8E] flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <span className="flex items-center gap-1.5">
-            <Shield className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
-            <span>{t('login.footerRbac')}</span>
+        {/* Clean Footer */}
+        <div className="bg-white px-5 sm:px-6 py-3.5 border-t border-[#E4ECF6] text-xs text-[#5B7092] flex items-center justify-between gap-3 shrink-0">
+          <span className="flex items-center gap-1.5 min-w-0">
+            <ShieldCheck className="w-4 h-4 text-[#0284C7] shrink-0" />
+            <span className="truncate">{t('login.footerRbac')}</span>
           </span>
           <button
             type="button"
             onClick={onClose}
-            className="ios-btn-secondary px-3.5 py-1.5 text-[11px] font-semibold"
+            className="min-h-[38px] px-4 rounded-xl bg-[#EDF3FA] hover:bg-[#DFE9F6] text-[#1E3357] text-xs font-semibold transition-colors shrink-0 cursor-pointer whitespace-nowrap"
           >
             {t('common.close')}
           </button>

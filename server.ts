@@ -5,7 +5,6 @@
 
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
-import { createServer as createViteServer } from 'vite';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -62,7 +61,6 @@ export const REQUIRED_PRODUCTION_ENV_VARS = [
   'SQL_USER',
   'SQL_PASSWORD',
   'SQL_DB_NAME',
-  'SESSION_SECRET',
 ] as const;
 
 export function getAllowedOrigins(rawEnv?: string): string[] {
@@ -1567,15 +1565,23 @@ async function startServer() {
     console.error(`[DEVNAPP ERP Server] ${(err as Error).message}`);
     process.exit(1);
   }
+  if (process.env.NODE_ENV === 'production' && !(process.env.SESSION_SECRET || '').trim()) {
+    console.warn(
+      '[DEVNAPP ERP Server] SESSION_SECRET not set; using an ephemeral CSPRNG secret for this instance (sessions reset on container restart).'
+    );
+  }
   const app = await createExpressApp();
   const PORT = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV === 'production') {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use('/Syst-me-de-Gestion-Interne-ERP', express.static(distDir));
+    app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+      res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

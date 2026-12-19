@@ -169,7 +169,7 @@ test('Production fail-fast rejects missing required env vars without leaking sec
     SQL_PASSWORD: secretValue,
   };
   const missing = getMissingProductionEnv(partialEnv);
-  assert.deepEqual(missing, ['SQL_HOST', 'SQL_USER', 'SQL_DB_NAME', 'SESSION_SECRET']);
+  assert.deepEqual(missing, ['SQL_HOST', 'SQL_USER', 'SQL_DB_NAME']);
 
   assert.throws(
     () => validateProductionEnv(partialEnv),
@@ -177,7 +177,6 @@ test('Production fail-fast rejects missing required env vars without leaking sec
       assert.ok(err.message.includes('SQL_HOST'));
       assert.ok(err.message.includes('SQL_USER'));
       assert.ok(err.message.includes('SQL_DB_NAME'));
-      assert.ok(err.message.includes('SESSION_SECRET'));
       assert.ok(!err.message.includes(secretValue));
       return true;
     }
