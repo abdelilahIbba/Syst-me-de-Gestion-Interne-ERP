@@ -8,6 +8,7 @@ import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Client, ClientType, ClientStatus } from '../types';
 import { formatDH, round2 } from '../utils/calculations';
+import { ClientImportModal } from './ClientImportModal';
 import {
   Search,
   Plus,
@@ -15,6 +16,10 @@ import {
   Mail,
   AlertTriangle,
   X,
+  Upload,
+  Pencil,
+  Trash2,
+  CheckCircle2,
 } from 'lucide-react';
 
 export const ClientsView: React.FC = () => {
@@ -26,6 +31,8 @@ export const ClientsView: React.FC = () => {
     payments,
     siteVisits,
     addClient,
+    updateClient,
+    deleteClient,
   } = useApp();
   const { t } = useI18n();
 
@@ -35,7 +42,16 @@ export const ClientsView: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'infos' | 'projets' | 'contrats' | 'factures' | 'paiements' | 'interventions'>('infos');
 
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [editingClient, setEditingClient] = useState<Client | null>(null);
+  const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+  const [confirmDeleteClient, setConfirmDeleteClient] = useState<Client | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [newError, setNewError] = useState<string | null>(null);
+
+  const showFeedback = (type: 'success' | 'error', message: string) => {
+    setFeedback({ type, message });
+    setTimeout(() => setFeedback(null), 5000);
+  };
 
   const [formData, setFormData] = useState({
     raison_sociale: '',
@@ -97,9 +113,68 @@ export const ClientsView: React.FC = () => {
     ? siteVisits.filter((v) => v.client_id === selectedClient.id)
     : [];
 
+  const emptyFormData = {
+    raison_sociale: '',
+    type: 'société' as ClientType,
+    ice: '',
+    if: '',
+    rc: '',
+    contact_nom: '',
+    contact_fonction: '',
+    telephone: '+212 5',
+    email: '',
+    adresse: '',
+    ville: 'Casablanca',
+    statut: 'actif' as ClientStatus,
+    commercial_id: 'EMP-004',
+    notes: '',
+  };
+
+  const openCreateModal = () => {
+    setEditingClient(null);
+    setFormData(emptyFormData);
+    setNewError(null);
+    setIsNewModalOpen(true);
+  };
+
+  const openEditModal = (client: Client) => {
+    setEditingClient(client);
+    setFormData({
+      raison_sociale: client.raison_sociale,
+      type: client.type,
+      ice: client.ice,
+      if: client.if,
+      rc: client.rc,
+      contact_nom: client.contact_nom,
+      contact_fonction: client.contact_fonction,
+      telephone: client.telephone,
+      email: client.email,
+      adresse: client.adresse,
+      ville: client.ville,
+      statut: client.statut,
+      commercial_id: client.commercial_id,
+      notes: client.notes || '',
+    });
+    setNewError(null);
+    setIsNewModalOpen(true);
+  };
+
   const handleCreateClient = (e: React.FormEvent) => {
     e.preventDefault();
     setNewError(null);
+
+    if (editingClient) {
+      const result = updateClient(editingClient.id, formData);
+      if (!result.success) {
+        setNewError(result.error || 'Error');
+        return;
+      }
+      setSelectedClient({ ...editingClient, ...formData });
+      setIsNewModalOpen(false);
+      setEditingClient(null);
+      showFeedback('success', t('clients.msg.updated', { name: formData.raison_sociale }));
+      return;
+    }
 
     const result = addClient({
       ...formData,
@@ -114,6 +189,23 @@ export const ClientsView: React.FC = () => {
       setSelectedClient(result.client);
     }
     setIsNewModalOpen(false);
+    showFeedback('success', t('clients.msg.created', { name: formData.raison_sociale }));
+  };
+
+  const handleConfirmDeleteClient = () => {
+    if (!confirmDeleteClient) return;
+    const res = deleteClient(confirmDeleteClient.id);
+    if (!res.success) {
+      showFeedback('error', res.error || t('clients.msg.deleteError'));
+      setConfirmDeleteClient(null);
+      return;
+    }
+    if (selectedClient?.id === confirmDeleteClient.id) {
+      const remaining = clients.filter((c) => c.id !== confirmDeleteClient.id);
+      setSelectedClient(remaining[0] || null);
+    }
+    showFeedback('success', t('clients.msg.deleted', { name: confirmDeleteClient.raison_sociale }));
+    setConfirmDeleteClient(null);
   };
 
   return (
@@ -127,17 +219,43 @@ export const ClientsView: React.FC = () => {
           </div>
         </div>
 
-        <button
-          onClick={() => {
-            setNewError(null);
-            setIsNewModalOpen(true);
-          }}
-          className="ios-btn-primary flex items-center justify-center gap-1.5 px-4 py-2 text-xs min-h-[38px] whitespace-nowrap shrink-0"
-        >
-          <Plus className="w-4 h-4" />
-          <span>{t('clients.newBtn')}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setIsImportModalOpen(true)}
+            className="ios-btn-secondary flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold min-h-[38px] whitespace-nowrap"
+          >
+            <Upload className="w-4 h-4 text-[#0284C7]" />
+            <span>{t('clients.import.btn')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="ios-btn-primary flex items-center justify-center gap-1.5 px-4 py-2 text-xs min-h-[38px] whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{t('clients.newBtn')}</span>
+          </button>
+        </div>
       </div>
+
+      {feedback && (
+        <div
+          className={`p-3.5 rounded-[16px] border text-xs flex items-center gap-2 font-medium ${
+            feedback.type === 'success'
+              ? 'bg-[#DCF4E8] border-[#A7DFC3] text-[#0E6245]'
+              : 'bg-[#FCE8EC] border-[#F3BCC8] text-[#9F1239]'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
 
       {/* Main split: Client List (Left) / 360° View (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
@@ -244,6 +362,24 @@ export const ClientsView: React.FC = () => {
                     >
                       <Mail className="w-3.5 h-3.5" />
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(selectedClient)}
+                      className="ios-btn-secondary p-2.5 text-[#273B63] hover:text-[#0284C7]"
+                      title={t('common.edit')}
+                      aria-label={t('common.edit')}
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteClient(selectedClient)}
+                      className="ios-btn-secondary p-2.5 text-[#546A8E] hover:text-[#9F1239] hover:border-[#F3BCC8]"
+                      title={t('common.delete')}
+                      aria-label={t('common.delete')}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
 
@@ -456,9 +592,15 @@ export const ClientsView: React.FC = () => {
           <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
             <div className="flex items-center justify-between border-b border-[#DAE5F2] pb-3">
-              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">{t('clients.modalTitle')}</h3>
+              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">
+                {editingClient ? t('clients.editModalTitle', { name: editingClient.raison_sociale }) : t('clients.modalTitle')}
+              </h3>
               <button
-                onClick={() => setIsNewModalOpen(false)}
+                type="button"
+                onClick={() => {
+                  setIsNewModalOpen(false);
+                  setEditingClient(null);
+                }}
                 className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] flex items-center justify-center text-[#546A8E] hover:text-[#0D1B38] transition-all active:scale-[0.93]"
               >
                 <X className="w-4 h-4" />
@@ -596,13 +738,57 @@ export const ClientsView: React.FC = () => {
                   type="submit"
                   className="ios-btn-primary px-4 py-2 min-h-[38px]"
                 >
-                  {t('clients.saveBtn')}
+                  {editingClient ? t('common.update') : t('clients.saveBtn')}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* Confirm Delete Client Modal */}
+      {confirmDeleteClient && (
+        <div className="ios-sheet-backdrop fixed inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-sm w-full p-5 sm:p-6 space-y-4">
+            <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
+            <div className="flex items-center gap-2.5 text-[#9F1239]">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h4 className="text-sm font-bold">{t('clients.deleteModalTitle')}</h4>
+            </div>
+            <p className="text-xs text-[#3C5073] leading-relaxed">
+              {t('clients.deletePrompt', { name: confirmDeleteClient.raison_sociale })}
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#DCE6F3] text-xs">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteClient(null)}
+                className="ios-btn-secondary px-3.5 py-2"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteClient}
+                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96]"
+              >
+                {t('common.delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CSV / Excel Import Modal */}
+      <ClientImportModal
+        isOpen={isImportModalOpen}
+        onClose={() => setIsImportModalOpen(false)}
+        onImported={(res) => {
+          showFeedback(
+            'success',
+            t('clients.import.successMsg', { imported: res.imported, skipped: res.skipped })
+          );
+        }}
+      />
     </div>
   );
 };

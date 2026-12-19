@@ -7,7 +7,6 @@ import React from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Language } from '../i18n/translations';
-import { UserRole } from '../types';
 import { findRole } from '../utils/rbac';
 import {
   FileSpreadsheet,
@@ -36,7 +35,7 @@ export const Header: React.FC<HeaderProps> = ({
   isMobileSimOpen,
   activeViewTitle,
 }) => {
-  const { currentUser, roles, switchUserRole, sheetsSyncStatus, syncWithGoogleSheets } = useApp();
+  const { currentUser, roles, sheetsSyncStatus, syncWithGoogleSheets } = useApp();
   const { language, setLanguage, supportedLanguages, t, tRole } = useI18n();
   const activeRole = findRole(currentUser.role_id || currentUser.role, roles);
 
@@ -123,22 +122,16 @@ export const Header: React.FC<HeaderProps> = ({
           </select>
         </div>
 
-        {/* Dynamic Role Switcher (reads from dynamic roles state) */}
-        <div className="flex items-center gap-1 sm:gap-1.5 bg-[#DCE6F4]/85 border border-[#C6D7EB] rounded-[13px] p-1 shadow-[inset_0_1px_1px_rgba(11,23,51,0.04)] shrink-0">
-          <Shield className="w-3.5 h-3.5 text-[#0284C7] ms-1 hidden lg:block" />
+        {/* Authenticated Role Badge (server-enforced, read-only) */}
+        <div
+          className="hidden sm:flex items-center gap-1.5 bg-[#DCE6F4]/85 border border-[#C6D7EB] rounded-[13px] px-2.5 py-1.5 min-h-[36px] shrink-0"
+          title={t('header.roleSelectAria')}
+        >
+          <Shield className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
           <span className="text-xs text-[#5C7398] hidden xl:inline">{t('header.roleLabel')}</span>
-          <select
-            value={activeRole?.key || currentUser.role}
-            onChange={(e) => switchUserRole(e.target.value as UserRole)}
-            className="text-[11px] sm:text-xs font-semibold text-[#0D1B38] bg-[#F4F8FD] border border-[#C9D9EC] rounded-[9px] py-1 px-1.5 sm:px-2 shadow-2xs focus:outline-hidden focus:ring-2 focus:ring-[#0284C7]/25 cursor-pointer max-w-[88px] sm:max-w-[155px] truncate"
-            aria-label={t('header.roleSelectAria')}
-          >
-            {roles.map((r) => (
-              <option key={r.id} value={r.key}>
-                {tRole(r.key, r.name)}
-              </option>
-            ))}
-          </select>
+          <span className="text-[11px] sm:text-xs font-semibold text-[#0D1B38] max-w-[140px] truncate">
+            {tRole(activeRole?.key || currentUser.role, activeRole?.name || currentUser.role)}
+          </span>
         </div>
 
         {/* Account Login / Switch Modal Trigger */}

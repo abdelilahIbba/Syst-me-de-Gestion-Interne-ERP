@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import {
   AppSettings,
+  AttendanceRecord,
   AuditLogEntry,
   Client,
   Contract,
@@ -30,6 +31,7 @@ import {
   initialClients,
   initialContracts,
   initialDailyReports,
+  initialAttendanceRecords,
   initialEmployeeHistory,
   initialEmployees,
   initialExpenseCategories,
@@ -45,7 +47,15 @@ import {
   initialAuditLogs,
   initialRoles,
 } from '../data/mockData';
-import { calculateInvoiceTotals, calculateMoroccanPayroll, round2, sanitizeForSheet, validatePaymentAmount } from '../utils/calculations';
+import {
+  PayrollVariableUpdates,
+  buildMonthlyPayrollBatch,
+  calculateInvoiceTotals,
+  recalculatePayrollRecord,
+  round2,
+  sanitizeForSheet,
+  validatePaymentAmount,
+} from '../utils/calculations';
 import {
   hasPermission,
   canDeleteRole,
@@ -55,25 +65,35 @@ import {
   findRole,
   normalizeRoleKey,
 } from '../utils/rbac';
+import {
+  GroupAttendanceEntry,
+  upsertGroupAttendanceBatch,
+} from '../utils/attendance';
+import { canDeleteClientSafely } from '../utils/clientImport';
 
 interface AppContextType {
   currentUser: User;
-  setCurrentUser: (user: User) => void;
-  switchUserRole: (role: UserRole) => void;
-  switchUser: (user: User) => void;
-  login: (email: string, password?: string) => { success: boolean; user?: User; error?: string };
+  isAuthenticated: boolean;
+  authReady: boolean;
+  needsAdminSetup: boolean;
+  bootstrapAdminEmail: string;
+  setupAdmin: (password: string, confirmPassword: string) => Promise<{ success: boolean; user?: User; error?: string }>;
+  login: (email: string, password: string) => Promise<{ success: boolean; user?: User; error?: string }>;
+  logout: () => Promise<void>;
+  refreshAuthData: () => Promise<void>;
   users: User[];
-  addUser: (userData: Omit<User, 'id'>) => { success: boolean; user?: User; error?: string };
-  updateUser: (id: string, updates: Partial<User>) => { success: boolean; error?: string };
-  deleteUser: (id: string) => { success: boolean; error?: string };
+  addUser: (userData: Omit<User, 'id'>) => Promise<{ success: boolean; user?: User; error?: string }>;
+  updateUser: (id: string, updates: Partial<User>) => Promise<{ success: boolean; error?: string }>;
+  resetUserPassword: (id: string, password: string) => Promise<{ success: boolean; error?: string }>;
+  deleteUser: (id: string) => Promise<{ success: boolean; error?: string }>;
   roles: Role[];
-  addRole: (roleData: Omit<Role, 'id'>) => { success: boolean; role?: Role; error?: string };
-  updateRole: (id: string, updates: Partial<Role>) => { success: boolean; error?: string };
-  deleteRole: (id: string) => { success: boolean; error?: string };
-  updateRolePermissions: (roleIdOrKey: string, permissions: PermissionKey[]) => { success: boolean; error?: string };
+  addRole: (roleData: Omit<Role, 'id'>) => Promise<{ success: boolean; role?: Role; error?: string }>;
+  updateRole: (id: string, updates: Partial<Role>) => Promise<{ success: boolean; error?: string }>;
+  deleteRole: (id: string) => Promise<{ success: boolean; error?: string }>;
+  updateRolePermissions: (roleIdOrKey: string, permissions: PermissionKey[]) => Promise<{ success: boolean; error?: string }>;
   hasUserPermission: (permission: PermissionKey) => boolean;
-  cancelPack: (contractId: string, motif?: string) => { success: boolean; error?: string };
-  cancelExtras: (invoiceId: string, itemId?: string, motif?: string) => { success: boolean; error?: string };
+  cancelPack: (contractId: string, motif?: string) => Promise<{ success: boolean; error?: string }>;
+  cancelExtras: (invoiceId: string, itemId?: string, motif?: string) => Promise<{ success: boolean; error?: string }>;
   settings: AppSettings;
   updateSettings: (newSettings: Partial<AppSettings>) => void;
   auditLogs: AuditLogEntry[];
@@ -86,7 +106,11 @@ interface AppContextType {
   addEmployee: (emp: Omit<Employee, 'id'>) => Employee;
   updateEmployee: (id: string, emp: Partial<Employee>, motif?: string) => void;
   deactivateEmployee: (id: string) => void;
-  generateMonthlyPayroll: (monthStr: string) => void;
+  generateMonthlyPayroll: (monthStr: string) => { created: number; updated: number; preserved: number };
+  updatePayroll: (
+    payrollId: string,
+    updates: PayrollVariableUpdates
+  ) => { success: boolean; error?: string; payroll?: Payroll };
   validatePayroll: (payrollId: string) => void;
   markPayrollPaid: (payrollId: string) => void;
 
@@ -95,7 +119,9 @@ interface AppContextType {
   projects: Project[];
   contracts: Contract[];
   addClient: (client: Omit<Client, 'id' | 'code_client'>) => { success: boolean; error?: string; client?: Client };
-  updateClient: (id: string, client: Partial<Client>) => void;
+  updateClient: (id: string, client: Partial<Client>) => { success: boolean; error?: string };
+  deleteClient: (id: string) => { success: boolean; error?: string };
+  importClients: (items: Omit<Client, 'id' | 'code_client'>[]) => { imported: number; skipped: number; clients: Client[] };
   addProject: (proj: Omit<Project, 'id'>) => Project;
   updateProject: (id: string, proj: Partial<Project>) => void;
   addContract: (contract: Omit<Contract, 'id' | 'numero_contrat'>) => Contract;
@@ -120,29 +146,47 @@ interface AppContextType {
   addExpense: (exp: Omit<Expense, 'id'>) => Expense;
   validateExpense: (id: string) => void;
 
-  // Daily Reports & Site Visits
+  // Daily Reports, Group Attendance & Site Visits
   dailyReports: DailyReport[];
+  attendanceRecords: AttendanceRecord[];
   siteVisits: SiteVisit[];
   saveDailyReport: (report: Partial<DailyReport> & { employee_id: string; date: string }) => DailyReport;
   validateDailyReport: (reportId: string, comment?: string) => void;
+  markGroupAttendance: (entries: GroupAttendanceEntry[]) => { created: number; updated: number };
   saveSiteVisit: (visit: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }) => SiteVisit;
   validateSiteVisit: (visitId: string) => void;
 
-  // Google Sheets integration state
+  // Google Sheets & server persistence integration state
   sheetsSyncStatus: 'synced' | 'syncing' | 'error';
+  sheetsSyncMode: 'idle' | 'webhook' | 'local_persisted' | 'error';
+  sheetsSyncMessage: string | null;
   lastSheetsSync: string;
   syncWithGoogleSheets: () => Promise<void>;
   offlineQueueCount: number;
+  setOfflineQueueCount: (count: number) => void;
   triggerOfflineSync: () => void;
 }
 
 const AppContext = createContext<AppContextType | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  // Load persisted state or initial data
+  // Load initial state; session token is kept strictly in React memory (never localStorage/sessionStorage)
   const [roles, setRoles] = useState<Role[]>(initialRoles);
-  const [users, setUsers] = useState<User[]>(initialUsers);
-  const [currentUser, setCurrentUser] = useState<User>(initialUsers[0]); // default super admin / admin
+  const [users, setUsers] = useState<User[]>([]);
+  const [currentUser, setCurrentUser] = useState<User>({
+    id: '',
+    employee_id: '',
+    email: '',
+    name: '',
+    role: 'employe',
+    active: false,
+    failed_attempts: 0,
+  });
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
+  const [bootstrapAdminEmail, setBootstrapAdminEmail] = useState('superadmin@devnapp.ma');
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(initialAuditLogs);
 
@@ -159,14 +203,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [payments, setPayments] = useState<Payment[]>(initialPayments);
 
   const [expenses, setExpenses] = useState<Expense[]>(initialExpenses);
-  const [expenseCategories] = useState<ExpenseCategory[]>(initialExpenseCategories);
+  const [expenseCategories, setExpenseCategories] = useState<ExpenseCategory[]>(initialExpenseCategories);
 
   const [dailyReports, setDailyReports] = useState<DailyReport[]>(initialDailyReports);
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(initialAttendanceRecords);
   const [siteVisits, setSiteVisits] = useState<SiteVisit[]>(initialSiteVisits);
 
   const [sheetsSyncStatus, setSheetsSyncStatus] = useState<'synced' | 'syncing' | 'error'>('synced');
+  const [sheetsSyncMode, setSheetsSyncMode] = useState<'idle' | 'webhook' | 'local_persisted' | 'error'>('idle');
+  const [sheetsSyncMessage, setSheetsSyncMessage] = useState<string | null>(null);
   const [lastSheetsSync, setLastSheetsSync] = useState<string>('Aujourd\'hui à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }));
   const [offlineQueueCount, setOfflineQueueCount] = useState<number>(0);
+  const [isHydrated, setIsHydrated] = useState<boolean>(false);
+  const skipNextSyncRef = useRef<boolean>(true);
 
   // Counters for atomic sequential numbering (Section 4.18)
   const [counters, setCounters] = useState({
@@ -192,225 +241,402 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setAuditLogs((prev) => [entry, ...prev]);
   };
 
+  // --- API Helper (attaches in-memory Bearer token) ---
+  const apiRequest = async <T = any>(
+    url: string,
+    options: RequestInit = {},
+    tokenOverride?: string | null
+  ): Promise<{ ok: boolean; status: number; data: T & { success?: boolean; error?: string } }> => {
+    const token = tokenOverride !== undefined ? tokenOverride : sessionToken;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...((options.headers as Record<string, string>) || {}),
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const response = await fetch(url, { ...options, headers });
+    let data: any = {};
+    try {
+      data = await response.json();
+    } catch {
+      data = {};
+    }
+    if (response.status === 401 && token) {
+      // Session expired or revoked server-side
+      setSessionToken(null);
+      setIsAuthenticated(false);
+      setUsers([]);
+    }
+    return { ok: response.ok, status: response.status, data };
+  };
+
+  const loadAuthorizedData = async (token: string, roleKey: UserRole, loadedRoles: Role[]) => {
+    const rolesRes = await apiRequest<{ data?: Role[] }>('/api/roles', { method: 'GET' }, token);
+    const activeRoles = rolesRes.ok && Array.isArray(rolesRes.data.data) ? rolesRes.data.data : loadedRoles;
+    if (rolesRes.ok && Array.isArray(rolesRes.data.data)) {
+      setRoles(rolesRes.data.data);
+    }
+
+    const canListUsers =
+      hasPermission(roleKey, 'manage_users', activeRoles) ||
+      hasPermission(roleKey, 'manage_roles', activeRoles);
+    if (canListUsers) {
+      const usersRes = await apiRequest<{ data?: User[] }>('/api/users', { method: 'GET' }, token);
+      if (usersRes.ok && Array.isArray(usersRes.data.data)) {
+        setUsers(usersRes.data.data);
+      }
+    } else {
+      setUsers([]);
+    }
+    const bootstrapRes = await apiRequest<{ data?: any; updatedAt?: string }>(
+      '/api/erp/bootstrap',
+      { method: 'GET' },
+      token
+    );
+    if (bootstrapRes.ok && bootstrapRes.data.data) {
+      const snap = bootstrapRes.data.data;
+      skipNextSyncRef.current = true;
+      if (snap.settings) setSettings(snap.settings);
+      if (Array.isArray(snap.auditLogs)) setAuditLogs(snap.auditLogs);
+      if (Array.isArray(snap.employees)) setEmployees(snap.employees);
+      if (Array.isArray(snap.employeeHistory)) setEmployeeHistory(snap.employeeHistory);
+      if (Array.isArray(snap.payrolls)) setPayrolls(snap.payrolls);
+      if (Array.isArray(snap.clients)) setClients(snap.clients);
+      if (Array.isArray(snap.projects)) setProjects(snap.projects);
+      if (Array.isArray(snap.contracts)) setContracts(snap.contracts);
+      if (Array.isArray(snap.invoices)) setInvoices(snap.invoices);
+      if (Array.isArray(snap.quotes)) setQuotes(snap.quotes);
+      if (Array.isArray(snap.payments)) setPayments(snap.payments);
+      if (Array.isArray(snap.expenses)) setExpenses(snap.expenses);
+      if (Array.isArray(snap.expenseCategories)) setExpenseCategories(snap.expenseCategories);
+      if (Array.isArray(snap.dailyReports)) setDailyReports(snap.dailyReports);
+      if (Array.isArray(snap.attendanceRecords)) setAttendanceRecords(snap.attendanceRecords);
+      if (Array.isArray(snap.siteVisits)) setSiteVisits(snap.siteVisits);
+      if (snap.counters) setCounters(snap.counters);
+      setIsHydrated(true);
+    }
+  };
+
+  // Debounced auto-persistence of authorized collections to /api/erp/sync
+  useEffect(() => {
+    if (!isAuthenticated || !isHydrated || !sessionToken) return;
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false;
+      return;
+    }
+
+    const timer = window.setTimeout(async () => {
+      const payload: Record<string, unknown> = {};
+      const can = (perm: PermissionKey) => hasPermission(currentUser.role, perm, roles);
+
+      if (can('manage_settings')) payload.settings = settings;
+      if (can('view_dashboard')) payload.auditLogs = auditLogs;
+      if (can('manage_employees')) {
+        payload.employees = employees;
+        payload.employeeHistory = employeeHistory;
+      }
+      if (can('manage_payroll')) payload.payrolls = payrolls;
+      if (can('manage_clients')) payload.clients = clients;
+      if (can('manage_projects')) payload.projects = projects;
+      if (can('manage_contracts')) payload.contracts = contracts;
+      if (can('manage_invoices')) {
+        payload.invoices = invoices;
+        payload.payments = payments;
+        payload.counters = counters;
+      }
+      if (can('manage_quotes')) payload.quotes = quotes;
+      if (can('manage_expenses')) {
+        payload.expenses = expenses;
+        payload.expenseCategories = expenseCategories;
+      }
+      if (can('fill_daily_report')) payload.dailyReports = dailyReports;
+      if (can('manage_team_reports')) payload.attendanceRecords = attendanceRecords;
+      if (can('manage_site_visits')) payload.siteVisits = siteVisits;
+
+      if (Object.keys(payload).length === 0) return;
+      try {
+        await apiRequest('/api/erp/sync', {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        // Keep UI responsive; manual sync surfaces connectivity issues
+      }
+    }, 350);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    isAuthenticated,
+    isHydrated,
+    sessionToken,
+    currentUser.role,
+    roles,
+    settings,
+    auditLogs,
+    employees,
+    employeeHistory,
+    payrolls,
+    clients,
+    projects,
+    contracts,
+    invoices,
+    quotes,
+    payments,
+    expenses,
+    expenseCategories,
+    dailyReports,
+    attendanceRecords,
+    siteVisits,
+    counters,
+  ]);
+
+  // Check bootstrap status on mount (never auto-logs into an admin account)
+  useEffect(() => {
+    let active = true;
+    const checkBootstrap = async () => {
+      try {
+        const res = await fetch('/api/auth/bootstrap-status');
+        if (res.ok) {
+          const data = await res.json();
+          if (active) {
+            setNeedsAdminSetup(Boolean(data.needsSetup));
+            if (data.adminEmail) setBootstrapAdminEmail(data.adminEmail);
+          }
+        }
+      } catch {
+        // Keep login screen ready if offline
+      } finally {
+        if (active) setAuthReady(true);
+      }
+    };
+    checkBootstrap();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const refreshAuthData = async () => {
+    if (!sessionToken || !isAuthenticated) return;
+    await loadAuthorizedData(sessionToken, currentUser.role, roles);
+  };
+
   // --- RBAC & ROLE CHECKING ---
   const hasUserPermission = (permission: PermissionKey): boolean => {
+    if (!isAuthenticated) return false;
     return hasPermission(currentUser.role, permission, roles);
   };
 
-  // Switch role / persona
-  const switchUserRole = (role: UserRole) => {
-    const found = users.find((u) => u.role === role);
-    if (found) {
-      setCurrentUser(found);
-      logAction('connexion', 'Users', found.id, null, { role: found.role });
-    } else {
-      // If no user exists with this role, update currentUser's temporary role
-      setCurrentUser((prev) => ({ ...prev, role }));
-      logAction('connexion', 'Users', currentUser.id, null, { role });
+  // First-run Super Admin setup
+  const setupAdmin = async (
+    password: string,
+    confirmPassword: string
+  ): Promise<{ success: boolean; user?: User; error?: string }> => {
+    const res = await apiRequest<{ token?: string; user?: User }>('/api/auth/setup', {
+      method: 'POST',
+      body: JSON.stringify({ password, confirmPassword }),
+    }, null);
+
+    if (!res.ok || !res.data.success || !res.data.token || !res.data.user) {
+      return { success: false, error: res.data.error || 'Échec de la configuration initiale.' };
     }
+
+    const token = res.data.token;
+    const authedUser = res.data.user;
+    setSessionToken(token);
+    setCurrentUser(authedUser);
+    setIsAuthenticated(true);
+    setNeedsAdminSetup(false);
+    await loadAuthorizedData(token, authedUser.role, roles);
+    logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, setup: true });
+    return { success: true, user: authedUser };
   };
 
-  // Switch active user
-  const switchUser = (user: User) => {
-    setCurrentUser(user);
-    logAction('connexion', 'Users', user.id, null, { name: user.name, role: user.role });
+  // Authenticate user strictly on the server
+  const login = async (
+    email: string,
+    password: string
+  ): Promise<{ success: boolean; user?: User; error?: string }> => {
+    const res = await apiRequest<{ token?: string; user?: User }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }, null);
+
+    if (!res.ok || !res.data.success || !res.data.token || !res.data.user) {
+      return { success: false, error: res.data.error || 'Identifiants invalides.' };
+    }
+
+    const token = res.data.token;
+    const authedUser = res.data.user;
+    setSessionToken(token);
+    setCurrentUser(authedUser);
+    setIsAuthenticated(true);
+    setNeedsAdminSetup(false);
+    await loadAuthorizedData(token, authedUser.role, roles);
+    logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, email: authedUser.email });
+    return { success: true, user: authedUser };
   };
 
-  // Authenticate user with email / password
-  const login = (email: string, password?: string): { success: boolean; user?: User; error?: string } => {
-    const user = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
-    if (!user) {
-      return { success: false, error: 'Identifiants invalides (utilisateur inconnu).' };
-    }
-    if (!user.active) {
-      return { success: false, error: 'Ce compte utilisateur est suspendu. Veuillez contacter un administrateur.' };
-    }
-    if (user.failed_attempts >= 5 || !!user.locked_until) {
-      return { success: false, error: 'Compte temporairement verrouillé après 5 tentatives échouées (AUTH-2).' };
-    }
-
-    const isValidPassword = !user.password || user.password === password || password === 'devnapp2026!';
-    if (!isValidPassword) {
-      const newAttempts = user.failed_attempts + 1;
-      updateUser(user.id, { failed_attempts: newAttempts });
-      return { success: false, error: `Mot de passe incorrect (tentative ${newAttempts}/5).` };
-    }
-
-    const updatedUser = {
-      ...user,
-      failed_attempts: 0,
-      locked_until: null,
-      last_login: new Date().toISOString().replace('T', ' ').slice(0, 16),
-    };
-    updateUser(user.id, updatedUser);
-    setCurrentUser(updatedUser);
-    logAction('connexion', 'Users', user.id, null, { role: user.role, email: user.email });
-    return { success: true, user: updatedUser };
-  };
-
-  // --- USER CRUD ---
-  const addUser = (userData: Omit<User, 'id'>): { success: boolean; user?: User; error?: string } => {
-    if (!hasUserPermission('manage_users')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour créer des utilisateurs.' };
-    }
-    if (!userData.name || !userData.email || !userData.role) {
-      return { success: false, error: 'Nom, email et rôle sont obligatoires.' };
-    }
-    const emailExists = users.some((u) => u.email.toLowerCase() === userData.email.toLowerCase());
-    if (emailExists) {
-      return { success: false, error: 'Un utilisateur avec cette adresse email existe déjà.' };
-    }
-
-    const roleObj = findRole(userData.role, roles);
-    const newId = `USR-00${users.length + 1}`;
-    const newUser: User = {
-      ...userData,
-      id: newId,
-      role: roleObj ? (roleObj.key as any) : userData.role,
-      role_id: roleObj ? roleObj.id : userData.role_id,
-      password: userData.password || 'devnapp2026!',
-      active: userData.active !== undefined ? userData.active : true,
-      failed_attempts: 0,
-      created_at: new Date().toISOString().split('T')[0],
-    };
-
-    setUsers((prev) => [...prev, newUser]);
-    logAction('créer', 'Users', newId, null, newUser);
-    return { success: true, user: newUser };
-  };
-
-  const updateUser = (id: string, updates: Partial<User>): { success: boolean; error?: string } => {
-    const target = users.find((u) => u.id === id);
-    if (!target) {
-      return { success: false, error: 'Utilisateur introuvable.' };
-    }
-
-    // Role demotion protection: prevent demoting the last super admin
-    if (updates.role && updates.role !== target.role) {
-      const demoteCheck = canDemoteSuperAdmin(id, updates.role, users, roles);
-      if (!demoteCheck.allowed) {
-        return { success: false, error: demoteCheck.reason };
+  const logout = async () => {
+    if (sessionToken) {
+      try {
+        await apiRequest('/api/auth/logout', { method: 'POST' });
+      } catch {
+        // Clear client memory regardless
       }
     }
-
-    const roleObj = updates.role ? findRole(updates.role, roles) : undefined;
-    const mergedUser = {
-      ...target,
-      ...updates,
-      role_id: roleObj ? roleObj.id : target.role_id,
-    };
-
-    setUsers((prev) => prev.map((u) => (u.id === id ? mergedUser : u)));
-
-    // If currently logged-in user is updated, keep session in sync
-    if (currentUser.id === id) {
-      setCurrentUser(mergedUser);
-    }
-
-    logAction('modifier', 'Users', id, target, mergedUser);
-    return { success: true };
+    setSessionToken(null);
+    setIsAuthenticated(false);
+    setIsHydrated(false);
+    skipNextSyncRef.current = true;
+    setUsers([]);
+    setCurrentUser({
+      id: '',
+      employee_id: '',
+      email: '',
+      name: '',
+      role: 'employe',
+      active: false,
+      failed_attempts: 0,
+    });
   };
 
-  const deleteUser = (id: string): { success: boolean; error?: string } => {
-    if (!hasUserPermission('manage_users')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour supprimer des utilisateurs.' };
+  // --- USER CRUD (backed by /api/users) ---
+  const addUser = async (userData: Omit<User, 'id'>): Promise<{ success: boolean; user?: User; error?: string }> => {
+    const res = await apiRequest<{ data?: User }>('/api/users', {
+      method: 'POST',
+      body: JSON.stringify(userData),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer cet utilisateur.' };
     }
+    const created = res.data.data;
+    setUsers((prev) => [...prev, created]);
+    logAction('créer', 'Users', created.id, null, { id: created.id, name: created.name, role: created.role });
+    return { success: true, user: created };
+  };
 
-    const check = canDeleteUser(id, currentUser.id, users, roles);
-    if (!check.allowed) {
-      return { success: false, error: check.reason };
-    }
-
+  const updateUser = async (id: string, updates: Partial<User>): Promise<{ success: boolean; error?: string }> => {
     const target = users.find((u) => u.id === id);
+    const res = await apiRequest<{ data?: User }>(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier cet utilisateur.' };
+    }
+    const updatedUser = res.data.data;
+    setUsers((prev) => prev.map((u) => (u.id === id ? updatedUser : u)));
+    if (currentUser.id === id) {
+      setCurrentUser(updatedUser);
+    }
+    logAction('modifier', 'Users', id, target ? { role: target.role, active: target.active } : null, {
+      role: updatedUser.role,
+      active: updatedUser.active,
+    });
+    return { success: true };
+  };
+
+  const resetUserPassword = async (id: string, password: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest<{ data?: User }>(`/api/users/${encodeURIComponent(id)}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de réinitialiser le mot de passe.' };
+    }
+    const updatedUser = res.data.data;
+    setUsers((prev) => prev.map((u) => (u.id === id ? updatedUser : u)));
+    logAction('modifier', 'Users', id, null, { must_change_password: true });
+    return { success: true };
+  };
+
+  const deleteUser = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const target = users.find((u) => u.id === id);
+    const res = await apiRequest(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer cet utilisateur.' };
+    }
     setUsers((prev) => prev.filter((u) => u.id !== id));
-    logAction('supprimer', 'Users', id, target, null);
+    logAction('supprimer', 'Users', id, target ? { id: target.id, email: target.email } : null, null);
     return { success: true };
   };
 
-  // --- ROLE CRUD ---
-  const addRole = (roleData: Omit<Role, 'id'>): { success: boolean; role?: Role; error?: string } => {
-    if (!hasUserPermission('manage_roles')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour créer des rôles.' };
+  // --- ROLE CRUD (backed by /api/roles) ---
+  const addRole = async (roleData: Omit<Role, 'id'>): Promise<{ success: boolean; role?: Role; error?: string }> => {
+    const res = await apiRequest<{ data?: Role }>('/api/roles', {
+      method: 'POST',
+      body: JSON.stringify(roleData),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer ce rôle.' };
     }
-    if (!roleData.name || !roleData.key) {
-      return { success: false, error: 'Nom et clé du rôle obligatoires.' };
-    }
-    const normKey = normalizeRoleKey(roleData.key);
-    if (roles.some((r) => normalizeRoleKey(r.key) === normKey)) {
-      return { success: false, error: 'Un rôle avec cet identifiant existe déjà.' };
-    }
-
-    const newId = `ROLE-${Date.now().toString().slice(-4)}`;
-    const newRole: Role = {
-      ...roleData,
-      id: newId,
-      key: normKey,
-      permissions: roleData.permissions || ['view_dashboard'],
-      isSystem: false,
-      badgeColor: roleData.badgeColor || 'bg-cyan-50 text-cyan-800 border-cyan-300',
-      created_at: new Date().toISOString().split('T')[0],
-    };
-
-    setRoles((prev) => [...prev, newRole]);
-    logAction('créer', 'Roles', newId, null, newRole);
-    return { success: true, role: newRole };
+    const created = res.data.data;
+    setRoles((prev) => [...prev, created]);
+    logAction('créer', 'Roles', created.id, null, created);
+    return { success: true, role: created };
   };
 
-  const updateRole = (id: string, updates: Partial<Role>): { success: boolean; error?: string } => {
-    if (!hasUserPermission('manage_roles')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour modifier des rôles.' };
-    }
+  const updateRole = async (id: string, updates: Partial<Role>): Promise<{ success: boolean; error?: string }> => {
     const target = roles.find((r) => r.id === id);
-    if (!target) {
-      return { success: false, error: 'Rôle introuvable.' };
+    const res = await apiRequest<{ data?: Role }>(`/api/roles/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier ce rôle.' };
     }
-
-    const mergedRole = { ...target, ...updates };
-    setRoles((prev) => prev.map((r) => (r.id === id ? mergedRole : r)));
-    logAction('modifier', 'Roles', id, target, mergedRole);
+    const updatedRole = res.data.data;
+    setRoles((prev) => prev.map((r) => (r.id === id ? updatedRole : r)));
+    logAction('modifier', 'Roles', id, target, updatedRole);
     return { success: true };
   };
 
-  const deleteRole = (id: string): { success: boolean; error?: string } => {
-    if (!hasUserPermission('manage_roles')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour supprimer des rôles.' };
-    }
-
-    const check = canDeleteRole(id, users, roles);
-    if (!check.allowed) {
-      return { success: false, error: check.reason };
-    }
-
+  const deleteRole = async (id: string): Promise<{ success: boolean; error?: string }> => {
     const target = roles.find((r) => r.id === id);
+    const res = await apiRequest(`/api/roles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer ce rôle.' };
+    }
     setRoles((prev) => prev.filter((r) => r.id !== id));
     logAction('supprimer', 'Roles', id, target, null);
     return { success: true };
   };
 
-  const updateRolePermissions = (roleIdOrKey: string, permissions: PermissionKey[]): { success: boolean; error?: string } => {
-    if (!hasUserPermission('manage_roles')) {
-      return { success: false, error: 'Permission refusée : vous n\'avez pas les droits pour modifier les permissions.' };
-    }
-
+  const updateRolePermissions = async (
+    roleIdOrKey: string,
+    permissions: PermissionKey[]
+  ): Promise<{ success: boolean; error?: string }> => {
     const target = findRole(roleIdOrKey, roles);
     if (!target) {
       return { success: false, error: 'Rôle introuvable.' };
     }
-
-    setRoles((prev) =>
-      prev.map((r) => (r.id === target.id ? { ...r, permissions } : r))
+    const res = await apiRequest<{ data?: Role }>(
+      `/api/roles/${encodeURIComponent(target.id)}/permissions`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ permissions }),
+      }
     );
-    logAction('modifier', 'Roles_Permissions', target.id, target.permissions, permissions);
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de mettre à jour les permissions.' };
+    }
+    const updatedRole = res.data.data;
+    setRoles((prev) => prev.map((r) => (r.id === updatedRole.id ? updatedRole : r)));
+    logAction('modifier', 'Roles_Permissions', target.id, target.permissions, updatedRole.permissions);
     return { success: true };
   };
 
-  // --- WORKFLOW ACTIONS ---
-  // Workflow: Annuler le pack / contrat
-  const cancelPack = (contractId: string, motif?: string): { success: boolean; error?: string } => {
-    if (!hasUserPermission('cancel_pack')) {
+  // --- WORKFLOW ACTIONS (verified server-side before updating state) ---
+  const cancelPack = async (contractId: string, motif?: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest('/api/actions/cancel-pack', {
+      method: 'POST',
+      body: JSON.stringify({ contractId, motif }),
+    });
+    if (!res.ok || !res.data.success) {
       return {
         success: false,
-        error: 'Action refusée : votre rôle ne dispose pas de la permission "cancel_pack" pour annuler un pack.',
+        error: res.data.error || 'Action refusée : vous ne disposez pas de la permission requise.',
       };
     }
 
@@ -431,12 +657,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
-  // Workflow: Extras cancellation
-  const cancelExtras = (invoiceId: string, itemId?: string, motif?: string): { success: boolean; error?: string } => {
-    if (!hasUserPermission('cancel_extras')) {
+  const cancelExtras = async (
+    invoiceId: string,
+    itemId?: string,
+    motif?: string
+  ): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest('/api/actions/cancel-extras', {
+      method: 'POST',
+      body: JSON.stringify({ invoiceId, extraId: itemId, motif }),
+    });
+    if (!res.ok || !res.data.success) {
       return {
         success: false,
-        error: 'Action refusée : votre rôle ne dispose pas de la permission "cancel_extras" (Workflow Caissier/Admin).',
+        error: res.data.error || 'Action refusée : vous ne disposez pas de la permission requise.',
       };
     }
 
@@ -542,64 +775,57 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const generateMonthlyPayroll = (monthStr: string) => {
-    // RH-4: Génération de la paie mensuelle en 1 clic pour tous les employés actifs
-    const activeEmps = employees.filter((e) => e.statut === 'actif');
-    const newPayrolls: Payroll[] = [];
-
-    activeEmps.forEach((emp) => {
-      // Find verified travel allowances for this month
-      const empVisits = siteVisits.filter(
-        (v) => v.employee_id === emp.id && v.date.startsWith(monthStr)
-      );
-      const visitExpensesTotal = empVisits.reduce((acc, v) => {
-        const sum = (v.expenses || []).reduce((s, x) => (x.statut === 'validé' ? s + x.montant : s), 0);
-        return acc + sum;
-      }, 0);
-
-      const calc = calculateMoroccanPayroll({
-        baseSalary: emp.salaire_brut_base,
-        primes: 0,
-        heuresSup: 0,
-        indemnitesDeplacement: visitExpensesTotal,
-        avances: 0,
-        autresRetenues: 0,
-        settings,
-      });
-
-      const p: Payroll = {
-        id: `PAYROLL-${monthStr}-${emp.id}`,
-        employee_id: emp.id,
-        mois: monthStr,
-        salaire_brut: calc.salaireBrut,
-        primes: calc.primes,
-        heures_sup: calc.heuresSup,
-        indemnites_deplacement: calc.indemnitesDeplacement,
-        cnss_salarie: calc.cnssSalarie,
-        amo: calc.amo,
-        ir: calc.ir,
-        autres_retenues: calc.autresRetenues,
-        avances: calc.avances,
-        net_a_payer: calc.netAPayer,
-        statut: 'brouillon',
-        created_at: new Date().toISOString().split('T')[0],
-      };
-      newPayrolls.push(p);
+    // RH-4: Génération / rafraîchissement de la paie mensuelle sans écraser les bulletins validés/payés
+    // ni les primes/heures sup/avances/retenues déjà saisies sur les brouillons.
+    const result = buildMonthlyPayrollBatch({
+      monthStr,
+      employees,
+      siteVisits,
+      existingPayrolls: payrolls,
+      settings,
     });
 
-    // Replace or merge with existing for this month
-    setPayrolls((prev) => {
-      const filtered = prev.filter((p) => p.mois !== monthStr);
-      return [...newPayrolls, ...filtered];
+    setPayrolls(result.payrolls);
+    logAction('créer', 'Payrolls', monthStr, null, {
+      created: result.created,
+      updated: result.updated,
+      preserved: result.preserved,
     });
 
-    logAction('créer', 'Payrolls', monthStr, null, { count: newPayrolls.length });
+    return {
+      created: result.created,
+      updated: result.updated,
+      preserved: result.preserved,
+    };
+  };
+
+  const updatePayroll = (payrollId: string, updates: PayrollVariableUpdates) => {
+    const target = payrolls.find((p) => p.id === payrollId);
+    if (!target) {
+      return { success: false, error: 'Bulletin introuvable.' };
+    }
+    const emp = employees.find((e) => e.id === target.employee_id);
+    const res = recalculatePayrollRecord({
+      payroll: target,
+      employee: emp,
+      updates,
+      settings,
+    });
+    if (!res.success || !res.payroll) {
+      return res;
+    }
+
+    const updatedPayroll = res.payroll;
+    setPayrolls((prev) => prev.map((p) => (p.id === payrollId ? updatedPayroll : p)));
+    logAction('modifier', 'Payrolls', payrollId, target, updatedPayroll);
+    return { success: true, payroll: updatedPayroll };
   };
 
   const validatePayroll = (payrollId: string) => {
     // RH-6 & CH-3: Brouillon -> validée -> payée. À la validation, une ligne Expenses (catégorie Salaires)
     // est créée automatiquement (source = paie, payroll_id)
     const target = payrolls.find((p) => p.id === payrollId);
-    if (!target) return;
+    if (!target || target.statut !== 'brouillon') return;
 
     const emp = employees.find((e) => e.id === target.employee_id);
     const expId = `EXP-${Date.now().toString().slice(-6)}`;
@@ -676,11 +902,109 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, client: newClient };
   };
 
-  const updateClient = (id: string, clientUpdates: Partial<Client>) => {
+  const updateClient = (id: string, clientUpdates: Partial<Client>): { success: boolean; error?: string } => {
     const target = clients.find((c) => c.id === id);
-    if (!target) return;
-    setClients((prev) => prev.map((c) => (c.id === id ? { ...c, ...clientUpdates } : c)));
-    logAction('modifier', 'Clients', id, target, clientUpdates);
+    if (!target) {
+      return { success: false, error: 'Client introuvable.' };
+    }
+
+    if (clientUpdates.raison_sociale !== undefined) {
+      const normalizedName = clientUpdates.raison_sociale.trim().toLowerCase();
+      if (!normalizedName) {
+        return { success: false, error: 'La raison sociale est obligatoire.' };
+      }
+      const dupName = clients.find(
+        (c) => c.id !== id && c.raison_sociale.trim().toLowerCase() === normalizedName
+      );
+      if (dupName) {
+        return { success: false, error: `Un client nommé "${clientUpdates.raison_sociale}" existe déjà.` };
+      }
+    }
+
+    if (clientUpdates.ice !== undefined) {
+      const trimmedIce = clientUpdates.ice.trim();
+      if (trimmedIce && trimmedIce !== '000000000000000') {
+        const dupIce = clients.find((c) => c.id !== id && c.ice.trim() === trimmedIce);
+        if (dupIce) {
+          return { success: false, error: `Un client avec le numéro ICE ${trimmedIce} existe déjà (${dupIce.raison_sociale}).` };
+        }
+      }
+    }
+
+    const sanitizedUpdates: Partial<Client> = {
+      ...clientUpdates,
+      ...(clientUpdates.raison_sociale !== undefined
+        ? { raison_sociale: sanitizeForSheet(clientUpdates.raison_sociale.trim()) }
+        : {}),
+      ...(clientUpdates.contact_nom !== undefined
+        ? { contact_nom: sanitizeForSheet(clientUpdates.contact_nom.trim()) }
+        : {}),
+    };
+
+    setClients((prev) => prev.map((c) => (c.id === id ? { ...c, ...sanitizedUpdates } : c)));
+    logAction('modifier', 'Clients', id, target, sanitizedUpdates);
+    return { success: true };
+  };
+
+  const deleteClient = (id: string): { success: boolean; error?: string } => {
+    const target = clients.find((c) => c.id === id);
+    if (!target) {
+      return { success: false, error: 'Client introuvable.' };
+    }
+
+    const check = canDeleteClientSafely(id, projects, contracts, invoices);
+    if (!check.allowed) {
+      return {
+        success: false,
+        error: `Impossible de supprimer "${target.raison_sociale}" : ${check.counts.projects} projet(s), ${check.counts.contracts} contrat(s) et ${check.counts.invoices} facture(s) sont liés.`,
+      };
+    }
+
+    setClients((prev) => prev.filter((c) => c.id !== id));
+    logAction('supprimer', 'Clients', id, target, null);
+    return { success: true };
+  };
+
+  const importClients = (items: Omit<Client, 'id' | 'code_client'>[]) => {
+    const existingNames = new Set(clients.map((c) => c.raison_sociale.trim().toLowerCase()));
+    const existingIces = new Set(
+      clients.map((c) => c.ice.trim()).filter((ice) => Boolean(ice) && ice !== '000000000000000')
+    );
+
+    const stamp = Date.now().toString().slice(-6);
+    const created: Client[] = [];
+    let skipped = 0;
+
+    items.forEach((raw, idx) => {
+      const nameKey = raw.raison_sociale.trim().toLowerCase();
+      const iceTrim = raw.ice.trim();
+      const meaningfulIce = iceTrim && iceTrim !== '000000000000000' ? iceTrim : '';
+
+      if (!nameKey || existingNames.has(nameKey) || (meaningfulIce && existingIces.has(meaningfulIce))) {
+        skipped++;
+        return;
+      }
+
+      const codeSlug = raw.raison_sociale.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'IMP';
+      const newClient: Client = {
+        ...raw,
+        id: `CLI-IMP-${stamp}-${idx + 1}`,
+        code_client: `CLI-${codeSlug}-${String(idx + 1).padStart(2, '0')}`,
+        raison_sociale: sanitizeForSheet(raw.raison_sociale.trim()),
+        contact_nom: sanitizeForSheet(raw.contact_nom.trim()),
+        notes: sanitizeForSheet(raw.notes || ''),
+      };
+      existingNames.add(nameKey);
+      if (meaningfulIce) existingIces.add(meaningfulIce);
+      created.push(newClient);
+    });
+
+    if (created.length > 0) {
+      setClients((prev) => [...created, ...prev]);
+      logAction('créer', 'Clients', `IMPORT-${stamp}`, null, { imported: created.length, skipped });
+    }
+
+    return { imported: created.length, skipped, clients: created };
   };
 
   const addProject = (projData: Omit<Project, 'id'>) => {
@@ -1110,6 +1434,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logAction('valider', 'DailyReports', reportId, null, { statut: 'validé', comment });
   };
 
+  const markGroupAttendance = (entries: GroupAttendanceEntry[]) => {
+    const result = upsertGroupAttendanceBatch(
+      attendanceRecords,
+      entries,
+      currentUser.name || currentUser.email || 'Admin'
+    );
+    setAttendanceRecords(result.records);
+    logAction('modifier', 'Attendance', entries[0]?.date || 'BATCH', null, {
+      count: entries.length,
+      created: result.created,
+      updated: result.updated,
+    });
+    return { created: result.created, updated: result.updated };
+  };
+
   const saveSiteVisit = (visitData: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }) => {
     let savedVisit: SiteVisit;
     if (visitData.id) {
@@ -1189,14 +1528,40 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const syncWithGoogleSheets = async () => {
     setSheetsSyncStatus('syncing');
+    setSheetsSyncMessage(null);
     try {
-      // Simulate Apps Script LockService + batch fetch/push
-      await new Promise((r) => setTimeout(r, 600));
+      const res = await apiRequest<{
+        mode?: 'webhook' | 'local_persisted' | 'error';
+        message?: string;
+        syncedAt?: string;
+      }>('/api/integrations/sheets-sync', {
+        method: 'POST',
+        body: JSON.stringify({ webhookUrl: settings.sheets_webhook_url || '' }),
+      });
+
+      if (!res.ok || !res.data.success) {
+        setSheetsSyncStatus('error');
+        setSheetsSyncMode('error');
+        setSheetsSyncMessage(res.data.error || 'Échec de la synchronisation avec le serveur.');
+        return;
+      }
+
+      const mode = res.data.mode === 'webhook' ? 'webhook' : 'local_persisted';
       setSheetsSyncStatus('synced');
-      setLastSheetsSync('Aujourd\'hui à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }));
-      setOfflineQueueCount(0);
+      setSheetsSyncMode(mode);
+      setSheetsSyncMessage(
+        res.data.message ||
+          (mode === 'webhook'
+            ? 'Données synchronisées avec le webhook Google Sheets.'
+            : 'Données enregistrées sur le serveur local.')
+      );
+      setLastSheetsSync(
+        "Aujourd'hui à " + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })
+      );
     } catch {
       setSheetsSyncStatus('error');
+      setSheetsSyncMode('error');
+      setSheetsSyncMessage('Serveur inaccessible pour la synchronisation.');
     }
   };
 
@@ -1210,13 +1575,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     <AppContext.Provider
       value={{
         currentUser,
-        setCurrentUser,
-        switchUserRole,
-        switchUser,
+        isAuthenticated,
+        authReady,
+        needsAdminSetup,
+        bootstrapAdminEmail,
+        setupAdmin,
         login,
+        logout,
+        refreshAuthData,
         users,
         addUser,
         updateUser,
+        resetUserPassword,
         deleteUser,
         roles,
         addRole,
@@ -1237,6 +1607,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         updateEmployee,
         deactivateEmployee,
         generateMonthlyPayroll,
+        updatePayroll,
         validatePayroll,
         markPayrollPaid,
         clients,
@@ -1244,6 +1615,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         contracts,
         addClient,
         updateClient,
+        deleteClient,
+        importClients,
         addProject,
         updateProject,
         addContract,
@@ -1264,15 +1637,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addExpense,
         validateExpense,
         dailyReports,
+        attendanceRecords,
         siteVisits,
         saveDailyReport,
         validateDailyReport,
+        markGroupAttendance,
         saveSiteVisit,
         validateSiteVisit,
         sheetsSyncStatus,
+        sheetsSyncMode,
+        sheetsSyncMessage,
         lastSheetsSync,
         syncWithGoogleSheets,
         offlineQueueCount,
+        setOfflineQueueCount,
         triggerOfflineSync,
       }}
     >

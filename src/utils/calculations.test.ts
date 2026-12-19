@@ -16,7 +16,10 @@ import {
   validateDailyReportHours,
   calculateMonthlyProjectProfitability,
   calculateProjectsComparisonData,
+  recalculatePayrollRecord,
+  buildMonthlyPayrollBatch,
 } from './calculations';
+import { Employee, Payroll, SiteVisit } from '../types';
 
 test('formatDH formats numbers cleanly with DH currency symbol', () => {
   assert.equal(formatDH(0), '0,00 DH');
@@ -214,6 +217,215 @@ test('calculateProjectsComparisonData compares project revenues against direct c
   assert.equal(result[1].revenusEncaisses, 0);
   assert.equal(result[1].chargesDirectes, 1000);
   assert.equal(result[1].beneficeNet, -1000);
+});
+
+test('recalculatePayrollRecord updates draft variables and rejects non-draft slips', () => {
+  const draft: Payroll = {
+    id: 'PAY-1',
+    employee_id: 'EMP-1',
+    mois: '2026-10',
+    salaire_brut: 10000,
+    primes: 0,
+    heures_sup: 0,
+    indemnites_deplacement: 0,
+    cnss_salarie: 268.8,
+    amo: 226,
+    ir: 1200,
+    autres_retenues: 0,
+    avances: 0,
+    net_a_payer: 8305.2,
+    statut: 'brouillon',
+  };
+
+  const res = recalculatePayrollRecord({
+    payroll: draft,
+    employee: { salaire_brut_base: 10000 },
+    updates: {
+      primes: 1500,
+      heures_sup: 500,
+      indemnites_deplacement: 300,
+      avances: 1000,
+      autres_retenues: 200,
+    },
+    settings: { cnss_rate_employee: 4.48, cnss_ceiling: 6000, amo_rate_employee: 2.26 },
+  });
+
+  assert.equal(res.success, true);
+  assert.ok(res.payroll);
+  assert.equal(res.payroll.salaire_brut, 12300);
+  assert.equal(res.payroll.primes, 1500);
+  assert.equal(res.payroll.heures_sup, 500);
+  assert.equal(res.payroll.indemnites_deplacement, 300);
+  assert.equal(res.payroll.avances, 1000);
+  assert.equal(res.payroll.autres_retenues, 200);
+  assert.equal(res.payroll.cnss_salarie, 268.8);
+  assert.equal(res.payroll.amo, round2(12300 * 0.0226));
+  assert.equal(
+    res.payroll.net_a_payer,
+    round2(12300 - res.payroll.cnss_salarie - res.payroll.amo - res.payroll.ir - 1000 - 200)
+  );
+
+  // Paid slips cannot be edited
+  const paidRes = recalculatePayrollRecord({
+    payroll: { ...draft, statut: 'payée' },
+    employee: { salaire_brut_base: 10000 },
+    updates: { primes: 500 },
+  });
+  assert.equal(paidRes.success, false);
+  assert.ok(paidRes.error);
+});
+
+test('buildMonthlyPayrollBatch preserves validated/paid slips and keeps draft variable pay inputs', () => {
+  const makeEmp = (id: string, base: number, statut: Employee['statut'] = 'actif'): Employee => ({
+    id,
+    matricule: `MAT-${id}`,
+    nom: 'Test',
+    prenom: id,
+    cin: 'AA000',
+    date_naissance: '1990-01-01',
+    telephone: '0600000000',
+    email: `${id}@devnapp.ma`,
+    adresse: 'Casablanca',
+    poste: 'Dev',
+    departement: 'Tech',
+    type_contrat: 'CDI',
+    date_embauche: '2024-01-01',
+    salaire_brut_base: base,
+    salaire_net_base: base * 0.8,
+    numero_cnss: '123456',
+    mode_paiement: 'virement',
+    rib: '0000',
+    statut,
+  });
+
+  const employees: Employee[] = [
+    makeEmp('EMP-PAID', 12000, 'actif'),
+    makeEmp('EMP-DRAFT', 8000, 'actif'),
+    makeEmp('EMP-NEW', 10000, 'actif'),
+    makeEmp('EMP-OLD', 7000, 'sorti'),
+  ];
+
+  const existingPayrolls: Payroll[] = [
+    {
+      id: 'PAY-PAID',
+      employee_id: 'EMP-PAID',
+      mois: '2026-10',
+      salaire_brut: 13000,
+      primes: 1000,
+      heures_sup: 0,
+      indemnites_deplacement: 0,
+      cnss_salarie: 268.8,
+      amo: 293.8,
+      ir: 1800,
+      autres_retenues: 0,
+      avances: 0,
+      net_a_payer: 10637.4,
+      statut: 'payée',
+      date_paiement: '2026-10-31',
+      expense_id: 'EXP-1',
+    },
+    {
+      id: 'PAY-DRAFT',
+      employee_id: 'EMP-DRAFT',
+      mois: '2026-10',
+      salaire_brut: 8700,
+      primes: 500,
+      heures_sup: 200,
+      indemnites_deplacement: 0,
+      cnss_salarie: 268.8,
+      amo: 196.62,
+      ir: 600,
+      autres_retenues: 100,
+      avances: 300,
+      net_a_payer: 7234.58,
+      statut: 'brouillon',
+    },
+    {
+      id: 'PAY-OLD',
+      employee_id: 'EMP-OLD',
+      mois: '2026-10',
+      salaire_brut: 7000,
+      primes: 0,
+      heures_sup: 0,
+      indemnites_deplacement: 0,
+      cnss_salarie: 268.8,
+      amo: 158.2,
+      ir: 400,
+      autres_retenues: 0,
+      avances: 0,
+      net_a_payer: 6173,
+      statut: 'validée',
+    },
+    {
+      id: 'PAY-OTHER-MONTH',
+      employee_id: 'EMP-NEW',
+      mois: '2026-09',
+      salaire_brut: 10000,
+      primes: 0,
+      heures_sup: 0,
+      indemnites_deplacement: 0,
+      cnss_salarie: 268.8,
+      amo: 226,
+      ir: 1200,
+      autres_retenues: 0,
+      avances: 0,
+      net_a_payer: 8305.2,
+      statut: 'payée',
+    },
+  ];
+
+  const siteVisits: SiteVisit[] = [
+    {
+      id: 'VIS-1',
+      employee_id: 'EMP-DRAFT',
+      client_id: 'CLI-1',
+      date: '2026-10-15',
+      motif: 'Support',
+      heure_depart: '09:00',
+      heure_arrivee: '10:00',
+      heure_retour: '12:00',
+      travail_effectue: 'Fix',
+      resultat: 'résolu',
+      facturable: false,
+      expenses: [{ id: 'EX-1', visit_id: 'VIS-1', type: 'essence', montant: 250, statut: 'validé' }],
+    },
+  ];
+
+  const batch = buildMonthlyPayrollBatch({
+    monthStr: '2026-10',
+    employees,
+    siteVisits,
+    existingPayrolls,
+    settings: { cnss_rate_employee: 4.48, cnss_ceiling: 6000, amo_rate_employee: 2.26 },
+    today: '2026-10-31',
+  });
+
+  assert.equal(batch.created, 1);   // EMP-NEW
+  assert.equal(batch.updated, 1);   // EMP-DRAFT
+  assert.equal(batch.preserved, 2); // EMP-PAID + EMP-OLD
+
+  const paid = batch.payrolls.find((p) => p.id === 'PAY-PAID');
+  assert.equal(paid?.statut, 'payée');
+  assert.equal(paid?.primes, 1000);
+  assert.equal(paid?.expense_id, 'EXP-1');
+
+  const draft = batch.payrolls.find((p) => p.id === 'PAY-DRAFT');
+  assert.equal(draft?.statut, 'brouillon');
+  assert.equal(draft?.primes, 500);
+  assert.equal(draft?.heures_sup, 200);
+  assert.equal(draft?.avances, 300);
+  assert.equal(draft?.autres_retenues, 100);
+  assert.equal(draft?.indemnites_deplacement, 250);
+  assert.equal(draft?.salaire_brut, 8950);
+
+  const created = batch.payrolls.find((p) => p.employee_id === 'EMP-NEW' && p.mois === '2026-10');
+  assert.ok(created);
+  assert.equal(created.statut, 'brouillon');
+  assert.equal(created.salaire_brut, 10000);
+
+  const otherMonth = batch.payrolls.find((p) => p.id === 'PAY-OTHER-MONTH');
+  assert.ok(otherMonth);
+  assert.equal(otherMonth.statut, 'payée');
 });
 
 

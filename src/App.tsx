@@ -27,10 +27,11 @@ import { AuditLogView } from './components/AuditLogView';
 import { GoogleSheetsModal } from './components/GoogleSheetsModal';
 import { MobileDeviceSimulator } from './components/MobileDeviceSimulator';
 import { LoginModal } from './components/LoginModal';
+import { AuthGate } from './components/AuthGate';
 import { I18nProvider, useI18n } from './context/I18nContext';
 import { TranslationKey } from './i18n/translations';
 import { canAccessNav, hasPermission } from './utils/rbac';
-import { ShieldAlert, AlertTriangle } from 'lucide-react';
+import { ShieldAlert, AlertTriangle, Loader2 } from 'lucide-react';
 
 const viewTitleKeys: Record<NavItemKey, TranslationKey> = {
   dashboard: 'view.dashboard',
@@ -217,11 +218,36 @@ function MainLayout() {
   );
 }
 
+function AppShell() {
+  const { authReady, isAuthenticated } = useApp();
+  const { t, dir } = useI18n();
+
+  if (!authReady) {
+    return (
+      <div
+        dir={dir}
+        className="min-h-screen devnapp-canvas flex items-center justify-center p-6 font-sans"
+      >
+        <div className="ios-card px-6 py-5 flex items-center gap-3 text-sm font-medium text-[#0D1B38]">
+          <Loader2 className="w-5 h-5 text-[#0284C7] animate-spin shrink-0" />
+          <span>{t('auth.loadingSession')}</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <AuthGate />;
+  }
+
+  return <MainLayout />;
+}
+
 export default function App() {
   return (
     <I18nProvider>
       <AppProvider>
-        <MainLayout />
+        <AppShell />
       </AppProvider>
     </I18nProvider>
   );

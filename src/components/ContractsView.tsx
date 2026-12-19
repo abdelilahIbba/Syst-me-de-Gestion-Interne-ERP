@@ -489,8 +489,8 @@ export const ContractsView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const res = cancelPack(cancelPackTarget.id, cancelMotif);
+                onClick={async () => {
+                  const res = await cancelPack(cancelPackTarget.id, cancelMotif);
                   if (res.success) {
                     setCancelMessage({
                       type: 'success',

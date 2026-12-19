@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { AppSettings, InvoiceItem } from '../types';
+import { AppSettings, Employee, InvoiceItem, Payroll, SiteVisit } from '../types';
 
 /**
  * Format an amount in Moroccan Dirham (MAD / DH)
@@ -133,6 +133,227 @@ export function calculateMoroccanPayroll(input: PayrollCalculationInput): Payrol
     indemnitesDeplacement: indemnites,
     avances,
     autresRetenues,
+  };
+}
+
+export interface PayrollVariableUpdates {
+  primes?: number;
+  heures_sup?: number;
+  indemnites_deplacement?: number;
+  avances?: number;
+  autres_retenues?: number;
+}
+
+/**
+ * Recalculate a draft payroll record after editing bonuses, overtime, travel allowances,
+ * advances, or other deductions. Rejects non-draft slips to protect accounting integrity.
+ */
+export function recalculatePayrollRecord(params: {
+  payroll: Payroll;
+  employee?: Pick<Employee, 'salaire_brut_base'>;
+  updates: PayrollVariableUpdates;
+  settings?: Partial<AppSettings>;
+}): { success: boolean; error?: string; payroll?: Payroll } {
+  const { payroll, employee, updates, settings } = params;
+
+  if (payroll.statut !== 'brouillon') {
+    return {
+      success: false,
+      error: 'Seuls les bulletins en brouillon peuvent être modifiés.',
+    };
+  }
+
+  const baseSalary =
+    employee?.salaire_brut_base !== undefined
+      ? Math.max(0, employee.salaire_brut_base)
+      : Math.max(
+          0,
+          round2(
+            payroll.salaire_brut -
+              (payroll.primes || 0) -
+              (payroll.heures_sup || 0) -
+              (payroll.indemnites_deplacement || 0)
+          )
+        );
+
+  const primes = Math.max(0, Number(updates.primes ?? payroll.primes) || 0);
+  const heuresSup = Math.max(0, Number(updates.heures_sup ?? payroll.heures_sup) || 0);
+  const indemnitesDeplacement = Math.max(
+    0,
+    Number(updates.indemnites_deplacement ?? payroll.indemnites_deplacement) || 0
+  );
+  const avances = Math.max(0, Number(updates.avances ?? payroll.avances) || 0);
+  const autresRetenues = Math.max(
+    0,
+    Number(updates.autres_retenues ?? payroll.autres_retenues) || 0
+  );
+
+  const calc = calculateMoroccanPayroll({
+    baseSalary,
+    primes,
+    heuresSup,
+    indemnitesDeplacement,
+    avances,
+    autresRetenues,
+    settings,
+  });
+
+  return {
+    success: true,
+    payroll: {
+      ...payroll,
+      salaire_brut: calc.salaireBrut,
+      primes: calc.primes,
+      heures_sup: calc.heuresSup,
+      indemnites_deplacement: calc.indemnitesDeplacement,
+      cnss_salarie: calc.cnssSalarie,
+      amo: calc.amo,
+      ir: calc.ir,
+      avances: calc.avances,
+      autres_retenues: calc.autresRetenues,
+      net_a_payer: calc.netAPayer,
+    },
+  };
+}
+
+/**
+ * Safely generate or refresh a month's payroll batch:
+ * - Preserves ALL validated/paid slips untouched (never overwrites or deletes them).
+ * - For existing draft slips, keeps previously entered primes, overtime, advances, and other deductions,
+ *   while refreshing base salary, validated site-visit travel allowances, and tax calculations.
+ * - Creates fresh draft slips for active employees who don't have a slip for that month yet.
+ * - Preserves slips for other months and any existing slips of inactive employees.
+ */
+export function buildMonthlyPayrollBatch(params: {
+  monthStr: string;
+  employees: Employee[];
+  siteVisits: SiteVisit[];
+  existingPayrolls: Payroll[];
+  settings?: Partial<AppSettings>;
+  today?: string;
+}): {
+  payrolls: Payroll[];
+  created: number;
+  updated: number;
+  preserved: number;
+} {
+  const {
+    monthStr,
+    employees,
+    siteVisits,
+    existingPayrolls,
+    settings,
+    today = new Date().toISOString().split('T')[0],
+  } = params;
+
+  const existingForMonthByEmp = new Map<string, Payroll>();
+  const otherMonthPayrolls: Payroll[] = [];
+
+  existingPayrolls.forEach((p) => {
+    if (p.mois === monthStr) {
+      existingForMonthByEmp.set(p.employee_id, p);
+    } else {
+      otherMonthPayrolls.push(p);
+    }
+  });
+
+  const activeEmps = employees.filter((e) => e.statut === 'actif');
+  const activeEmpIds = new Set(activeEmps.map((e) => e.id));
+
+  let created = 0;
+  let updated = 0;
+  let preserved = 0;
+
+  const nextMonthPayrolls: Payroll[] = [];
+
+  activeEmps.forEach((emp) => {
+    const existing = existingForMonthByEmp.get(emp.id);
+
+    // Never touch validated or paid slips
+    if (existing && existing.statut !== 'brouillon') {
+      nextMonthPayrolls.push(existing);
+      preserved += 1;
+      return;
+    }
+
+    // Sum validated travel allowances for this month
+    const visitExpensesTotal = siteVisits
+      .filter((v) => v.employee_id === emp.id && v.date.startsWith(monthStr))
+      .reduce((acc, v) => {
+        const sum = (v.expenses || []).reduce(
+          (s, x) => (x.statut === 'validé' ? s + x.montant : s),
+          0
+        );
+        return acc + sum;
+      }, 0);
+
+    const primes = existing?.primes || 0;
+    const heuresSup = existing?.heures_sup || 0;
+    const avances = existing?.avances || 0;
+    const autresRetenues = existing?.autres_retenues || 0;
+    const indemnitesDeplacement =
+      visitExpensesTotal > 0 ? round2(visitExpensesTotal) : existing?.indemnites_deplacement || 0;
+
+    const calc = calculateMoroccanPayroll({
+      baseSalary: emp.salaire_brut_base,
+      primes,
+      heuresSup,
+      indemnitesDeplacement,
+      avances,
+      autresRetenues,
+      settings,
+    });
+
+    if (existing) {
+      updated += 1;
+      nextMonthPayrolls.push({
+        ...existing,
+        salaire_brut: calc.salaireBrut,
+        primes: calc.primes,
+        heures_sup: calc.heuresSup,
+        indemnites_deplacement: calc.indemnitesDeplacement,
+        cnss_salarie: calc.cnssSalarie,
+        amo: calc.amo,
+        ir: calc.ir,
+        autres_retenues: calc.autresRetenues,
+        avances: calc.avances,
+        net_a_payer: calc.netAPayer,
+      });
+    } else {
+      created += 1;
+      nextMonthPayrolls.push({
+        id: `PAYROLL-${monthStr}-${emp.id}`,
+        employee_id: emp.id,
+        mois: monthStr,
+        salaire_brut: calc.salaireBrut,
+        primes: calc.primes,
+        heures_sup: calc.heuresSup,
+        indemnites_deplacement: calc.indemnitesDeplacement,
+        cnss_salarie: calc.cnssSalarie,
+        amo: calc.amo,
+        ir: calc.ir,
+        autres_retenues: calc.autresRetenues,
+        avances: calc.avances,
+        net_a_payer: calc.netAPayer,
+        statut: 'brouillon',
+        created_at: today,
+      });
+    }
+  });
+
+  // Preserve existing slips for employees no longer active
+  existingForMonthByEmp.forEach((p, empId) => {
+    if (!activeEmpIds.has(empId)) {
+      nextMonthPayrolls.push(p);
+      preserved += 1;
+    }
+  });
+
+  return {
+    payrolls: [...nextMonthPayrolls, ...otherMonthPayrolls],
+    created,
+    updated,
+    preserved,
   };
 }
 

@@ -7,12 +7,15 @@ import React, { useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { DailyReport, TaskStatus, WorkLocation } from '../types';
+import { GroupAttendancePanel } from './GroupAttendancePanel';
 import {
   CheckCircle2,
   Clock,
   AlertTriangle,
   MessageSquare,
   Calendar,
+  FileText,
+  Users,
 } from 'lucide-react';
 
 export const TeamReportsView: React.FC = () => {
@@ -20,6 +23,7 @@ export const TeamReportsView: React.FC = () => {
   const { t } = useI18n();
 
   const [selectedDate, setSelectedDate] = useState('2026-10-31');
+  const [viewMode, setViewMode] = useState<'reports' | 'attendance'>('attendance');
   const [managerComments, setManagerComments] = useState<Record<string, string>>({});
 
   const activeEmployees = employees.filter((e) => e.statut === 'actif');
@@ -63,7 +67,7 @@ export const TeamReportsView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2 ios-card !rounded-[14px] px-3 py-1.5">
+        <div className="flex items-center gap-2 ios-card !rounded-[14px] px-3 py-1.5 self-start sm:self-auto">
           <Calendar className="w-3.5 h-3.5 text-[#0284C7]" />
           <input
             type="date"
@@ -74,6 +78,34 @@ export const TeamReportsView: React.FC = () => {
         </div>
       </div>
 
+      {/* Main Segmented Switcher: Group Attendance vs Daily Reports */}
+      <div className="ios-segmented inline-flex items-center gap-1 text-xs font-semibold w-full sm:w-auto">
+        <button
+          type="button"
+          onClick={() => setViewMode('attendance')}
+          className={`flex-1 sm:flex-none px-4 py-2 rounded-[10px] flex items-center justify-center gap-1.5 transition-all active:scale-[0.97] whitespace-nowrap ${
+            viewMode === 'attendance' ? 'ios-segmented-active' : 'text-[#4B6187] hover:text-[#0D1B38]'
+          }`}
+        >
+          <Users className="w-3.5 h-3.5" />
+          <span>{t('attendance.tabTitle')}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setViewMode('reports')}
+          className={`flex-1 sm:flex-none px-4 py-2 rounded-[10px] flex items-center justify-center gap-1.5 transition-all active:scale-[0.97] whitespace-nowrap ${
+            viewMode === 'reports' ? 'ios-segmented-active' : 'text-[#4B6187] hover:text-[#0D1B38]'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          <span>{t('team.title')}</span>
+        </button>
+      </div>
+
+      {viewMode === 'attendance' ? (
+        <GroupAttendancePanel selectedDate={selectedDate} />
+      ) : (
+        <div className="space-y-6">
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="ios-card p-4 sm:p-5 flex items-center justify-between">
@@ -248,6 +280,8 @@ export const TeamReportsView: React.FC = () => {
           </div>
         )}
       </div>
+        </div>
+      )}
     </div>
   );
 };

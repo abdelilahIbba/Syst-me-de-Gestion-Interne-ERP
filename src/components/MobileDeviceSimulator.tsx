@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import {
@@ -16,7 +16,74 @@ import {
   X,
   Bell,
   CheckCircle2,
+  Trash2,
 } from 'lucide-react';
+import { SiteVisit } from '../types';
+
+const OFFLINE_QUEUE_STORAGE_KEY = 'devnapp_mobile_offline_queue_v1';
+
+interface QueuedMobileItem {
+  id: string;
+  kind: 'clock' | 'visit';
+  label: string;
+  createdAt: string;
+  payload?: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string };
+}
+
+function loadOfflineQueue(): QueuedMobileItem[] {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistOfflineQueue(items: QueuedMobileItem[]) {
+  try {
+    window.localStorage.setItem(OFFLINE_QUEUE_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // Storage quota exceeded or unavailable
+  }
+}
+
+/**
+ * Compresses an uploaded image file to a lightweight JPEG data URL (max 960px wide).
+ */
+async function compressImageFile(file: File): Promise<{ dataUrl: string; sizeKb: number }> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Impossible de lire le fichier image.'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Format image non pris en charge.'));
+    el.src = rawDataUrl;
+  });
+
+  const maxWidth = 960;
+  const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+  const targetWidth = Math.max(1, Math.round(img.width * scale));
+  const targetHeight = Math.max(1, Math.round(img.height * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Compression image indisponible.');
+  }
+  ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+  const compressed = canvas.toDataURL('image/jpeg', 0.72);
+  const sizeKb = Math.max(1, Math.round((compressed.length * 3) / 4 / 1024));
+  return { dataUrl: compressed, sizeKb };
+}
 
 export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => void }> = ({
   isOpen,
@@ -26,11 +93,16 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     currentUser,
     clients,
     saveSiteVisit,
+    setOfflineQueueCount,
   } = useApp();
   const { t, locale } = useI18n();
 
-  const [isOnline, setIsOnline] = useState(true);
-  const [offlineQueue, setOfflineQueue] = useState<string[]>([]);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineQueue, setOfflineQueue] = useState<QueuedMobileItem[]>(() =>
+    typeof window !== 'undefined' ? loadOfflineQueue() : []
+  );
   const [activeTab, setActiveTab] = useState<'accueil' | 'deplacement'>('accueil');
 
   // Fast clocking timestamps (MOB-4)
@@ -40,13 +112,34 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
   const [visitNotes, setVisitNotes] = useState('');
   const [selectedClientId, setSelectedClientId] = useState(clients[0]?.id || '');
 
-  // Photo simulation (MOB-5)
-  const [simulatedPhoto, setSimulatedPhoto] = useState<string | null>(null);
+  // Real receipt photo capture & compression (MOB-5)
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [capturedPhoto, setCapturedPhoto] = useState<string | null>(null);
+  const [capturedPhotoKb, setCapturedPhotoKb] = useState<number | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [fraisAmount, setFraisAmount] = useState('150');
   const [fraisType, setFraisType] = useState('essence');
 
   const [showDefaultNotif, setShowDefaultNotif] = useState(true);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Sync queue length with AppContext & localStorage
+  useEffect(() => {
+    persistOfflineQueue(offlineQueue);
+    setOfflineQueueCount(offlineQueue.length);
+  }, [offlineQueue, setOfflineQueueCount]);
+
+  // Listen to real browser online/offline transitions
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -55,11 +148,22 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     setTimeout(() => setToastMessage(null), 4000);
   };
 
+  const enqueueItem = (item: Omit<QueuedMobileItem, 'id' | 'createdAt'>) => {
+    setOfflineQueue((prev) => [
+      ...prev,
+      {
+        ...item,
+        id: `Q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+  };
+
   const handleDepart = () => {
     const time = new Date().toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
     setDepartTime(time);
     if (!isOnline) {
-      setOfflineQueue([...offlineQueue, t('mobile.offlineDepartLog', { time })]);
+      enqueueItem({ kind: 'clock', label: t('mobile.offlineDepartLog', { time }) });
     }
   };
 
@@ -67,7 +171,7 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     const time = new Date().toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
     setArriveeTime(time);
     if (!isOnline) {
-      setOfflineQueue([...offlineQueue, t('mobile.offlineArriveLog', { time })]);
+      enqueueItem({ kind: 'clock', label: t('mobile.offlineArriveLog', { time }) });
     }
   };
 
@@ -75,60 +179,102 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     const time = new Date().toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' });
     setRetourTime(time);
     if (!isOnline) {
-      setOfflineQueue([...offlineQueue, t('mobile.offlineReturnLog', { time })]);
+      enqueueItem({ kind: 'clock', label: t('mobile.offlineReturnLog', { time }) });
     }
   };
 
-  const handleSimulateCapturePhoto = () => {
-    // Simulate compressed photo of receipt (Section 14.7: Envoi base64 compressé < 1Mo)
-    setSimulatedPhoto('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="300" height="200" style="background:%23f1f5f9"><text x="20" y="40" font-family="sans-serif" font-size="14" fill="%230f172a">TICKET TOTAL ENERGIES</text><text x="20" y="70" font-family="monospace" font-size="12" fill="%23475569">Gasol 10ppm - 150.00 DH</text><text x="20" y="100" font-family="monospace" font-size="11" fill="%2364748b">Autoroute Casablanca - Marrakech</text><rect x="20" y="120" width="100" height="40" fill="%23cbd5e1"/></svg>');
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    setPhotoError(null);
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setPhotoError('Veuillez sélectionner une image valide (JPG, PNG, WebP).');
+      return;
+    }
+    try {
+      const { dataUrl, sizeKb } = await compressImageFile(file);
+      setCapturedPhoto(dataUrl);
+      setCapturedPhotoKb(sizeKb);
+    } catch (err) {
+      setPhotoError((err as Error).message || 'Erreur lors de la compression du justificatif.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const handleSaveMobileVisit = () => {
     const client = clients.find((c) => c.id === selectedClientId);
+    const visitPayload: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string } = {
+      employee_id: currentUser.employee_id,
+      client_id: selectedClientId,
+      date: new Date().toISOString().split('T')[0],
+      motif: `Mobile field intervention · ${client?.raison_sociale || 'Client'}`,
+      heure_depart: departTime || '09:00',
+      heure_arrivee: arriveeTime || '10:00',
+      heure_retour: retourTime || '17:00',
+      travail_effectue: visitNotes || 'Mobile intervention logged & receipt attached',
+      resultat: 'résolu',
+      facturable: true,
+      montant_facturable: 1200,
+      expenses: capturedPhoto || Number(fraisAmount) > 0
+        ? [
+            {
+              id: `MEXP-${Date.now()}`,
+              visit_id: '',
+              type: fraisType as 'essence' | 'transport' | 'repas',
+              montant: Number(fraisAmount) || 0,
+              justificatif_url: capturedPhoto || undefined,
+              statut: 'en attente',
+            },
+          ]
+        : [],
+    };
 
     if (isOnline) {
-      saveSiteVisit({
-        employee_id: currentUser.employee_id,
-        client_id: selectedClientId,
-        date: new Date().toISOString().split('T')[0],
-        motif: `Mobile field intervention · ${client?.raison_sociale || 'Client'}`,
-        heure_depart: departTime || '09:00',
-        heure_arrivee: arriveeTime || '10:00',
-        heure_retour: retourTime || '17:00',
-        travail_effectue: visitNotes || 'Mobile intervention logged & receipt attached',
-        resultat: 'résolu',
-        facturable: true,
-        montant_facturable: 1200,
-        expenses: simulatedPhoto
-          ? [
-              {
-                id: `MEXP-${Date.now()}`,
-                visit_id: '',
-                type: fraisType as 'essence' | 'transport' | 'repas',
-                montant: Number(fraisAmount) || 150,
-                statut: 'en attente',
-              },
-            ]
-          : [],
-      });
+      saveSiteVisit(visitPayload);
+      setVisitNotes('');
+      setCapturedPhoto(null);
+      setCapturedPhotoKb(null);
       triggerToast(t('mobile.savedOnlineToast'));
     } else {
-      setOfflineQueue([
-        ...offlineQueue,
-        t('mobile.offlineVisitLog', {
+      enqueueItem({
+        kind: 'visit',
+        label: t('mobile.offlineVisitLog', {
           client: client?.raison_sociale || 'Client',
           amount: fraisAmount,
         }),
-      ]);
+        payload: visitPayload,
+      });
+      setVisitNotes('');
+      setCapturedPhoto(null);
+      setCapturedPhotoKb(null);
       triggerToast(t('mobile.savedOfflineToast'));
     }
   };
 
   const handleSyncOfflineQueue = () => {
-    setOfflineQueue([]);
+    let replayedVisits = 0;
+    const remaining: QueuedMobileItem[] = [];
+
+    for (const item of offlineQueue) {
+      if (item.kind === 'visit' && item.payload) {
+        try {
+          saveSiteVisit(item.payload);
+          replayedVisits += 1;
+        } catch {
+          remaining.push(item);
+        }
+      }
+      // Clock events are acknowledged on sync
+    }
+
+    setOfflineQueue(remaining);
     setIsOnline(true);
-    triggerToast(t('mobile.syncedQueueToast'));
+    triggerToast(
+      replayedVisits > 0
+        ? `${t('mobile.syncedQueueToast')} (${replayedVisits})`
+        : t('mobile.syncedQueueToast')
+    );
   };
 
   return (
@@ -263,7 +409,7 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
                 </div>
               </div>
 
-              {/* Offline sync queue box (Section 14.6) */}
+              {/* Persistent Offline Sync Queue (Section 14.6) */}
               {offlineQueue.length > 0 && (
                 <div className="p-3 bg-amber-950/50 border border-amber-500/40 rounded-xl space-y-2">
                   <div className="flex items-center justify-between text-amber-300 font-bold text-[11px]">
@@ -276,8 +422,8 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
                     </button>
                   </div>
                   <div className="space-y-1 text-[10px] text-amber-200/85">
-                    {offlineQueue.map((item, i) => (
-                      <div key={i}>• {item}</div>
+                    {offlineQueue.map((item) => (
+                      <div key={item.id}>• {item.label}</div>
                     ))}
                   </div>
                 </div>
@@ -314,12 +460,21 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
                 />
               </div>
 
-              {/* Photo receipt capture (MOB-5) */}
+              {/* Real Photo Receipt Capture & Compression (MOB-5) */}
               <div className="p-3.5 bg-[#12234B] rounded-[18px] border border-[#1E3566] space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-bold">{t('mobile.receiptTitle')}</span>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    onChange={handleFileChange}
+                    className="hidden"
+                  />
                   <button
-                    onClick={handleSimulateCapturePhoto}
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
                     className="flex items-center gap-1 text-[11px] text-[#38BDF8] hover:text-[#7DD3FC] font-semibold whitespace-nowrap shrink-0 active:scale-[0.95] transition-transform"
                   >
                     <Camera className="w-3.5 h-3.5" />
@@ -346,10 +501,29 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
                   </select>
                 </div>
 
-                {simulatedPhoto && (
-                  <div className="mt-2 rounded-[12px] border border-[#1E3566] overflow-hidden bg-[#E6EEF8] p-1">
-                    <img src={simulatedPhoto} alt={t('mobile.photoCompressed')} className="w-full h-16 object-contain" />
-                    <div className="text-[9px] text-[#273B63] text-center font-mono pt-0.5">{t('mobile.photoCompressed')}</div>
+                {photoError && (
+                  <div className="text-[10px] text-rose-300 bg-rose-950/40 border border-rose-500/40 rounded-lg px-2 py-1">
+                    {photoError}
+                  </div>
+                )}
+
+                {capturedPhoto && (
+                  <div className="mt-2 rounded-[12px] border border-[#1E3566] overflow-hidden bg-[#E6EEF8] p-1 relative">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCapturedPhoto(null);
+                        setCapturedPhotoKb(null);
+                      }}
+                      className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow"
+                      aria-label="Supprimer la photo"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                    <img src={capturedPhoto} alt={t('mobile.photoCompressed')} className="w-full h-24 object-contain" />
+                    <div className="text-[9px] text-[#273B63] text-center font-mono pt-0.5">
+                      {t('mobile.photoCompressed')}{capturedPhotoKb ? ` · ${capturedPhotoKb} Ko JPEG` : ''}
+                    </div>
                   </div>
                 )}
               </div>

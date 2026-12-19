@@ -1189,8 +1189,8 @@ export const InvoicesView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  const res = cancelExtras(extrasTargetInvoice.id, selectedExtraItemId, extrasMotif);
+                onClick={async () => {
+                  const res = await cancelExtras(extrasTargetInvoice.id, selectedExtraItemId, extrasMotif);
                   if (res.success) {
                     setExtrasNotice({
                       type: 'success',

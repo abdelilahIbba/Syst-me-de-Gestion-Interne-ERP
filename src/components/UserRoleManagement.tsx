@@ -44,9 +44,9 @@ export const UserManagementSection: React.FC = () => {
     currentUser,
     addUser,
     updateUser,
+    resetUserPassword,
     deleteUser,
     hasUserPermission,
-    logAction,
   } = useApp();
   const { t, tRole } = useI18n();
 
@@ -57,11 +57,16 @@ export const UserManagementSection: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState<User | null>(null);
+  const [resetPwdTarget, setResetPwdTarget] = useState<User | null>(null);
+  const [resetPwdValue, setResetPwdValue] = useState('');
+  const [resetPwdConfirm, setResetPwdConfirm] = useState('');
+  const [resetPwdError, setResetPwdError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [formData, setFormData] = useState({
     name: '',
     email: '',
-    password: 'devnapp2026!',
+    password: '',
     role: roles[0]?.key || 'employe',
     employee_id: employees[0]?.id || '',
     active: true,
@@ -94,7 +99,7 @@ export const UserManagementSection: React.FC = () => {
     setFormData({
       name: '',
       email: '',
-      password: 'devnapp2026!',
+      password: '',
       role: roles.find((r) => r.key === 'employe')?.key || roles[0]?.key || 'employe',
       employee_id: employees[0]?.id || '',
       active: true,
@@ -108,7 +113,7 @@ export const UserManagementSection: React.FC = () => {
     setFormData({
       name: u.name,
       email: u.email,
-      password: u.password || 'devnapp2026!',
+      password: '',
       role: matchedRole?.key || u.role,
       employee_id: u.employee_id || '',
       active: u.active,
@@ -116,60 +121,78 @@ export const UserManagementSection: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editingUser) {
-      const res = updateUser(editingUser.id, {
-        name: formData.name.trim(),
-        email: formData.email.trim(),
-        role: formData.role,
-        employee_id: formData.employee_id,
-        active: formData.active,
-        ...(formData.password ? { password: formData.password } : {}),
-      });
-      if (!res.success) {
-        showFeedback('error', res.error || t('users.errorUpdate'));
-        return;
-      }
-      showFeedback('success', t('users.msg.updated', { name: formData.name }));
-      setIsModalOpen(false);
-    } else {
-      const res = addUser({
-        name: formData.name.trim(),
-        email: formData.email.trim(),
-        password: formData.password || 'devnapp2026!',
-        role: formData.role,
-        employee_id: formData.employee_id,
-        active: formData.active,
-        failed_attempts: 0,
-      });
-      if (!res.success) {
-        showFeedback('error', res.error || t('users.errorCreate'));
-        return;
-      }
-      showFeedback('success', t('users.msg.created', { name: formData.name }));
-      setIsModalOpen(false);
-    }
-  };
-
-  const handleDeleteConfirm = () => {
-    if (!confirmDeleteUser) return;
-    const res = deleteUser(confirmDeleteUser.id);
-    if (!res.success) {
-      showFeedback('error', res.error || t('users.errorDelete'));
-      setConfirmDeleteUser(null);
+    if (formData.password && formData.password.length < 8) {
+      showFeedback('error', t('auth.passwordMinLength'));
       return;
     }
-    showFeedback('success', t('users.msg.deleted', { name: confirmDeleteUser.name }));
-    setConfirmDeleteUser(null);
+    if (!editingUser && formData.password.length < 8) {
+      showFeedback('error', t('auth.passwordMinLength'));
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      if (editingUser) {
+        const res = await updateUser(editingUser.id, {
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          role: formData.role,
+          employee_id: formData.employee_id,
+          active: formData.active,
+          ...(formData.password ? { password: formData.password } : {}),
+        });
+        if (!res.success) {
+          showFeedback('error', res.error || t('users.errorUpdate'));
+          return;
+        }
+        showFeedback('success', t('users.msg.updated', { name: formData.name }));
+        setIsModalOpen(false);
+      } else {
+        const res = await addUser({
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          password: formData.password,
+          role: formData.role,
+          employee_id: formData.employee_id,
+          active: formData.active,
+          failed_attempts: 0,
+        });
+        if (!res.success) {
+          showFeedback('error', res.error || t('users.errorCreate'));
+          return;
+        }
+        showFeedback('success', t('users.msg.created', { name: formData.name }));
+        setIsModalOpen(false);
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleToggleStatus = (u: User) => {
+  const handleDeleteConfirm = async () => {
+    if (!confirmDeleteUser) return;
+    setIsSubmitting(true);
+    try {
+      const res = await deleteUser(confirmDeleteUser.id);
+      if (!res.success) {
+        showFeedback('error', res.error || t('users.errorDelete'));
+        setConfirmDeleteUser(null);
+        return;
+      }
+      showFeedback('success', t('users.msg.deleted', { name: confirmDeleteUser.name }));
+      setConfirmDeleteUser(null);
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleToggleStatus = async (u: User) => {
     if (u.id === currentUser.id) {
       showFeedback('error', t('users.msg.selfSuspend'));
       return;
     }
-    const res = updateUser(u.id, { active: !u.active });
+    const res = await updateUser(u.id, { active: !u.active });
     if (!res.success) {
       showFeedback('error', res.error || t('users.errorStatus'));
       return;
@@ -182,15 +205,48 @@ export const UserManagementSection: React.FC = () => {
     );
   };
 
-  const handleUnlock = (u: User) => {
-    updateUser(u.id, { failed_attempts: 0, locked_until: null });
+  const handleUnlock = async (u: User) => {
+    const res = await updateUser(u.id, { failed_attempts: 0, locked_until: null });
+    if (!res.success) {
+      showFeedback('error', res.error || t('users.errorUpdate'));
+      return;
+    }
     showFeedback('success', t('users.msg.unlocked', { name: u.name }));
   };
 
   const handleResetPassword = (u: User) => {
-    updateUser(u.id, { must_change_password: true, password: 'devnapp2026!' });
-    logAction('modifier', 'Users', u.id, null, { must_change_password: true });
-    showFeedback('success', t('users.msg.pwdReset', { name: u.name }));
+    setResetPwdTarget(u);
+    setResetPwdValue('');
+    setResetPwdConfirm('');
+    setResetPwdError(null);
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPwdTarget) return;
+    setResetPwdError(null);
+    if (resetPwdValue.length < 8) {
+      setResetPwdError(t('auth.passwordMinLength'));
+      return;
+    }
+    if (resetPwdValue !== resetPwdConfirm) {
+      setResetPwdError(t('auth.passwordMismatch'));
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await resetUserPassword(resetPwdTarget.id, resetPwdValue);
+      if (!res.success) {
+        setResetPwdError(res.error || t('users.errorUpdate'));
+        return;
+      }
+      showFeedback('success', t('users.msg.pwdReset', { name: resetPwdTarget.name }));
+      setResetPwdTarget(null);
+      setResetPwdValue('');
+      setResetPwdConfirm('');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -590,8 +646,11 @@ export const UserManagementSection: React.FC = () => {
                 <input
                   type="password"
                   required={!editingUser}
+                  minLength={8}
                   value={formData.password}
                   onChange={(e) => setFormData({ ...formData, password: e.target.value })}
+                  placeholder={editingUser ? t('auth.passwordOptionalHint') : t('auth.passwordMinPlaceholder')}
+                  autoComplete="new-password"
                   className="ios-input w-full p-2.5 font-mono"
                 />
               </div>
@@ -648,7 +707,8 @@ export const UserManagementSection: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="ios-btn-primary px-4 py-2 min-h-[38px]"
+                  disabled={isSubmitting}
+                  className="ios-btn-primary px-4 py-2 min-h-[38px] disabled:opacity-60"
                 >
                   {editingUser ? t('users.btn.saveEdit') : t('users.btn.create')}
                 </button>
@@ -681,12 +741,93 @@ export const UserManagementSection: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={isSubmitting}
                 onClick={handleDeleteConfirm}
-                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96]"
+                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96] disabled:opacity-60"
               >
                 {t('common.delete')}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Reset Password Modal */}
+      {resetPwdTarget && (
+        <div className="ios-sheet-backdrop fixed inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-sm w-full p-5 sm:p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
+            <div className="flex items-center justify-between border-b border-[#DCE6F3] pb-3">
+              <div className="flex items-center gap-2 text-[#0D1B38]">
+                <KeyRound className="w-4 h-4 text-[#0284C7] shrink-0" />
+                <h4 className="text-sm font-bold">{t('auth.resetPwdModalTitle', { name: resetPwdTarget.name })}</h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetPwdTarget(null)}
+                className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] flex items-center justify-center text-[#546A8E] hover:text-[#0D1B38] transition-all active:scale-[0.93]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {resetPwdError && (
+              <div className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[14px] text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{resetPwdError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleResetPasswordSubmit} className="space-y-3 text-xs">
+              <div>
+                <label className="block text-[#273B63] font-medium mb-1">
+                  {t('auth.resetPwdInputLabel')}
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={resetPwdValue}
+                  onChange={(e) => setResetPwdValue(e.target.value)}
+                  placeholder={t('auth.passwordMinPlaceholder')}
+                  autoComplete="new-password"
+                  className="ios-input w-full p-2.5 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[#273B63] font-medium mb-1">
+                  {t('auth.setupConfirmLabel')}
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={resetPwdConfirm}
+                  onChange={(e) => setResetPwdConfirm(e.target.value)}
+                  placeholder={t('auth.passwordMinPlaceholder')}
+                  autoComplete="new-password"
+                  className="ios-input w-full p-2.5 font-mono"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-[#DCE6F3]">
+                <button
+                  type="button"
+                  onClick={() => setResetPwdTarget(null)}
+                  className="ios-btn-secondary px-3.5 py-2"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSubmitting}
+                  className="ios-btn-primary px-4 py-2 disabled:opacity-60"
+                >
+                  {t('auth.resetPwdSubmitBtn')}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -750,10 +891,10 @@ export const RoleManagementSection: React.FC = () => {
     setIsModalOpen(true);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (editingRole) {
-      const res = updateRole(editingRole.id, {
+      const res = await updateRole(editingRole.id, {
         name: formData.name.trim(),
         description: formData.description.trim(),
         badgeColor: formData.badgeColor,
@@ -766,7 +907,7 @@ export const RoleManagementSection: React.FC = () => {
       setIsModalOpen(false);
     } else {
       const keyToUse = formData.key.trim() || normalizeRoleKey(formData.name);
-      const res = addRole({
+      const res = await addRole({
         name: formData.name.trim(),
         key: keyToUse,
         description: formData.description.trim(),
@@ -782,9 +923,9 @@ export const RoleManagementSection: React.FC = () => {
     }
   };
 
-  const handleDeleteConfirm = () => {
+  const handleDeleteConfirm = async () => {
     if (!confirmDeleteRole) return;
-    const res = deleteRole(confirmDeleteRole.id);
+    const res = await deleteRole(confirmDeleteRole.id);
     if (!res.success) {
       showFeedback('error', res.error || t('roles.errorDelete'));
       setConfirmDeleteRole(null);
@@ -1056,7 +1197,7 @@ export const RolePermissionsMatrixSection: React.FC = () => {
     setTimeout(() => setFeedback(null), 3500);
   };
 
-  const togglePermission = (role: Role, permKey: PermissionKey) => {
+  const togglePermission = async (role: Role, permKey: PermissionKey) => {
     if (!canManageRoles) return;
     if (normalizeRoleKey(role.key) === 'super_admin') return;
 
@@ -1065,7 +1206,7 @@ export const RolePermissionsMatrixSection: React.FC = () => {
       ? role.permissions.filter((p) => p !== permKey)
       : [...role.permissions, permKey];
 
-    const res = updateRolePermissions(role.id, updatedPerms);
+    const res = await updateRolePermissions(role.id, updatedPerms);
     if (!res.success) {
       showFeedback('error', res.error || t('matrix.errorUpdate'));
       return;
@@ -1080,16 +1221,18 @@ export const RolePermissionsMatrixSection: React.FC = () => {
     );
   };
 
-  const toggleAllForRole = (role: Role) => {
+  const toggleAllForRole = async (role: Role) => {
     if (!canManageRoles) return;
     if (normalizeRoleKey(role.key) === 'super_admin') return;
 
     const hasAll = role.permissions.length === ALL_PERMISSION_KEYS.length;
     const updatedPerms = hasAll ? (['view_dashboard'] as PermissionKey[]) : [...ALL_PERMISSION_KEYS];
-    const res = updateRolePermissions(role.id, updatedPerms);
-    if (res.success) {
-      showFeedback('success', t('matrix.msg.bulkUpdated', { role: tRole(role.key, role.name) }));
+    const res = await updateRolePermissions(role.id, updatedPerms);
+    if (!res.success) {
+      showFeedback('error', res.error || t('matrix.errorUpdate'));
+      return;
     }
+    showFeedback('success', t('matrix.msg.bulkUpdated', { role: tRole(role.key, role.name) }));
   };
 
   return (

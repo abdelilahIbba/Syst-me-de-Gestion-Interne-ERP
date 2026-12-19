@@ -333,6 +333,19 @@ export interface DailyReport {
   tasks?: ReportTask[];
 }
 
+export type AttendanceStatus = 'present' | 'remote' | 'late' | 'absent' | 'excused';
+
+export interface AttendanceRecord {
+  id: string;
+  employee_id: string;
+  date: string; // YYYY-MM-DD
+  status: AttendanceStatus;
+  check_in?: string; // HH:MM
+  note?: string;
+  marked_by?: string;
+  marked_at?: string;
+}
+
 export type VisitResult = 'résolu' | 'partiel' | 'à revoir';
 export type VisitExpenseType = 'transport' | 'essence' | 'repas' | 'hébergement' | 'autre';
 

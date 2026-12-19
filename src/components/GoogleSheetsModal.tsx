@@ -13,7 +13,10 @@ import {
   ShieldCheck,
   X,
   Table,
+  AlertCircle,
+  CheckCircle2,
 } from 'lucide-react';
+import { sanitizeForSheet } from '../utils/calculations';
 
 export const GoogleSheetsModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({
   isOpen,
@@ -33,6 +36,8 @@ export const GoogleSheetsModal: React.FC<{ isOpen: boolean; onClose: () => void 
     users,
     auditLogs,
     sheetsSyncStatus,
+    sheetsSyncMode,
+    sheetsSyncMessage,
     lastSheetsSync,
     syncWithGoogleSheets,
   } = useApp();
@@ -103,29 +108,86 @@ export const GoogleSheetsModal: React.FC<{ isOpen: boolean; onClose: () => void 
 
   const currentWb = workbooks.find((w) => w.id === activeWorkbook)!;
 
+  const csvCell = (val: string | number | null | undefined) => {
+    const safe = sanitizeForSheet(val == null ? '' : String(val));
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+
   const exportCurrentWorkbook = () => {
     let csvData = '';
     if (activeWorkbook === 'GS_CLIENTS_FACTURATION') {
-      csvData = 'Facture;Client;Date;Total TTC;Reste a Payer;Statut\n' +
-        invoices.map((i) => `${i.numero};"${clients.find(c => c.id === i.client_id)?.raison_sociale || ''}";${i.date_emission};${i.total_ttc};${i.reste_a_payer};${i.statut}`).join('\n');
+      csvData =
+        'Facture;Client;Date;Total TTC;Reste a Payer;Statut\n' +
+        invoices
+          .map((i) =>
+            [
+              csvCell(i.numero),
+              csvCell(clients.find((c) => c.id === i.client_id)?.raison_sociale || ''),
+              csvCell(i.date_emission),
+              i.total_ttc,
+              i.reste_a_payer,
+              csvCell(i.statut),
+            ].join(';')
+          )
+          .join('\n');
     } else if (activeWorkbook === 'GS_RH_PAIE') {
-      csvData = 'Matricule;Nom;Prenom;Poste;Brut;Net;Statut\n' +
-        employees.map((e) => `${e.matricule};${e.nom};${e.prenom};${e.poste};${e.salaire_brut_base};${e.salaire_net_base};${e.statut}`).join('\n');
+      csvData =
+        'Matricule;Nom;Prenom;Poste;Brut;Net;Statut\n' +
+        employees
+          .map((e) =>
+            [
+              csvCell(e.matricule),
+              csvCell(e.nom),
+              csvCell(e.prenom),
+              csvCell(e.poste),
+              e.salaire_brut_base,
+              e.salaire_net_base,
+              csvCell(e.statut),
+            ].join(';')
+          )
+          .join('\n');
     } else if (activeWorkbook === 'GS_CHARGES') {
-      csvData = 'Date;Libelle;Fournisseur;Montant TTC;Source;Statut\n' +
-        expenses.map((e) => `${e.date};"${e.libelle}";"${e.fournisseur}";${e.montant_ttc};${e.source};${e.statut}`).join('\n');
+      csvData =
+        'Date;Libelle;Fournisseur;Montant TTC;Source;Statut\n' +
+        expenses
+          .map((e) =>
+            [
+              csvCell(e.date),
+              csvCell(e.libelle),
+              csvCell(e.fournisseur),
+              e.montant_ttc,
+              csvCell(e.source),
+              csvCell(e.statut),
+            ].join(';')
+          )
+          .join('\n');
     } else {
-      csvData = 'Log_ID;Horodatage;Utilisateur;Action;Table;Enregistrement;IP\n' +
-        auditLogs.map((l) => `${l.id};${l.horodatage};"${l.user_name}";${l.action};${l.table};${l.enregistrement_id};${l.ip}`).join('\n');
+      csvData =
+        'Log_ID;Horodatage;Utilisateur;Action;Table;Enregistrement;IP\n' +
+        auditLogs
+          .map((l) =>
+            [
+              csvCell(l.id),
+              csvCell(l.horodatage),
+              csvCell(l.user_name),
+              csvCell(l.action),
+              csvCell(l.table),
+              csvCell(l.enregistrement_id),
+              csvCell(l.ip),
+            ].join(';')
+          )
+          .join('\n');
     }
 
-    const encoded = encodeURI('data:text/csv;charset=utf-8,' + csvData);
+    const blob = new Blob(['\uFEFF' + csvData], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = encoded;
+    a.href = url;
     a.download = `${activeWorkbook}_export_${new Date().toISOString().split('T')[0]}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -178,6 +240,26 @@ export const GoogleSheetsModal: React.FC<{ isOpen: boolean; onClose: () => void 
             {t('sheets.securityBody')}
           </p>
         </div>
+
+        {/* Live Sync Status Feedback */}
+        {sheetsSyncMessage && (
+          <div
+            className={`p-3 rounded-[16px] border text-xs flex items-start gap-2 ${
+              sheetsSyncMode === 'error'
+                ? 'bg-rose-50 border-rose-200 text-rose-800'
+                : sheetsSyncMode === 'webhook'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            {sheetsSyncMode === 'error' ? (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+            )}
+            <span className="leading-relaxed">{sheetsSyncMessage}</span>
+          </div>
+        )}
 
         {/* Workbook tabs (iOS Segmented Control) */}
         <div className="ios-segmented flex items-center gap-1 overflow-x-auto text-xs" dir="ltr">
