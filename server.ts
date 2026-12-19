@@ -31,6 +31,13 @@ import {
   saveDatabaseToDisk,
   validateExternalWebhookUrl,
 } from './server/store.ts';
+import { isPostgresConfigured } from './src/db/index.ts';
+import {
+  linkOrCreateFirebaseUser,
+  loadDatabaseFromPostgres,
+  saveDatabaseToPostgres,
+} from './server/postgresStore.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -152,12 +159,44 @@ function getEnvAdminPasswordHash(): string | undefined {
   return envPass ? hashPassword(envPass) : undefined;
 }
 
-// --- Persistent File-Backed Backend Store ---
+// --- Persistent Backend Store (Cloud SQL PostgreSQL in prod/dev runtime, isolated file store for offline tests) ---
+let usePostgres = isPostgresConfigured();
+let pgInitialized = false;
+let pgInitPromise: Promise<void> | null = null;
+let pgWriteQueue: Promise<void> = Promise.resolve();
 let currentStorePath = resolveStorePath();
-let db: PersistedDatabase = loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
+let db: PersistedDatabase = usePostgres
+  ? createSeedDatabase(getEnvAdminPasswordHash())
+  : loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
 let activeSessions = new Map<string, SessionRecord>();
 
+async function ensurePostgresLoaded(): Promise<void> {
+  if (!usePostgres || pgInitialized) return;
+  if (!pgInitPromise) {
+    pgInitPromise = (async () => {
+      try {
+        db = await loadDatabaseFromPostgres(getEnvAdminPasswordHash());
+        pgInitialized = true;
+      } catch (err) {
+        pgInitPromise = null;
+        throw err;
+      }
+    })();
+  }
+  await pgInitPromise;
+}
+
 function persistDb() {
+  if (usePostgres) {
+    db.updatedAt = new Date().toISOString();
+    const snapshot = JSON.parse(JSON.stringify(db)) as PersistedDatabase;
+    pgWriteQueue = pgWriteQueue
+      .then(() => saveDatabaseToPostgres(snapshot))
+      .catch((err) => {
+        console.error('[DEVNAPP Server] Failed to persist state to PostgreSQL:', err);
+      });
+    return;
+  }
   saveDatabaseToDisk(currentStorePath, db);
 }
 
@@ -175,6 +214,9 @@ export function getDbRoles(): Role[] {
 
 export function resetServerState(options?: { storePath?: string }) {
   if (options?.storePath) {
+    usePostgres = false;
+    pgInitialized = false;
+    pgInitPromise = null;
     currentStorePath = resolveStorePath(options.storePath);
   }
   db = createSeedDatabase(getEnvAdminPasswordHash());
@@ -183,6 +225,9 @@ export function resetServerState(options?: { storePath?: string }) {
 }
 
 export function reloadServerStateFromDisk(storePath?: string) {
+  usePostgres = false;
+  pgInitialized = false;
+  pgInitPromise = null;
   if (storePath) {
     currentStorePath = resolveStorePath(storePath);
   }
@@ -208,30 +253,57 @@ function extractBearerToken(req: Request): string {
 }
 
 /**
- * Require a verified, non-revoked server-side Bearer session token.
+ * Require a verified server-side session token (HMAC-SHA256 Bearer session OR Firebase ID token).
  * Client-supplied role/user headers are never trusted.
  */
-export const requireAuth = (req: Request, res: Response, next: NextFunction) => {
+export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   const token = extractBearerToken(req);
-  const session = verifySessionToken(token);
-  if (!session) {
+  if (!token) {
     return res.status(401).json({
       success: false,
       error: 'Authentification requise : session invalide ou expirée.',
     });
   }
 
-  const user = db.users.find((u) => u.id === session.userId);
-  if (!user || !user.active) {
-    activeSessions.delete(session.tokenId);
-    return res.status(401).json({
-      success: false,
-      error: 'Session révoquée ou compte suspendu.',
-    });
+  // 1) Try local HMAC-SHA256 session token
+  const session = verifySessionToken(token);
+  if (session) {
+    const user = db.users.find((u) => u.id === session.userId);
+    if (!user || !user.active) {
+      activeSessions.delete(session.tokenId);
+      return res.status(401).json({
+        success: false,
+        error: 'Session révoquée ou compte suspendu.',
+      });
+    }
+    (req as AuthenticatedRequest).auth = { user, tokenId: session.tokenId, token };
+    return next();
   }
 
-  (req as AuthenticatedRequest).auth = { user, tokenId: session.tokenId, token };
-  next();
+  // 2) Try Firebase Auth Google ID token (only valid when token has 3 JWT segments)
+  if (token.split('.').length === 3) {
+    try {
+      const decoded = await adminAuth.verifyIdToken(token);
+      if (decoded.email) {
+        let user = db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase());
+        if (!user && usePostgres) {
+          user = await linkOrCreateFirebaseUser(decoded.uid, decoded.email, decoded.name);
+          db.users.push(user);
+        }
+        if (user && user.active) {
+          (req as AuthenticatedRequest).auth = { user, tokenId: `fb:${decoded.uid}`, token };
+          return next();
+        }
+      }
+    } catch {
+      // Fall through to 401
+    }
+  }
+
+  return res.status(401).json({
+    success: false,
+    error: 'Authentification requise : session invalide ou expirée.',
+  });
 };
 
 /**
@@ -270,11 +342,8 @@ function sanitizePermissions(input: unknown): PermissionKey[] | null {
   return filtered;
 }
 
-function generateNextId(prefix: string, existingIds: string[]): string {
-  const randomSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-  const candidate = `${prefix}-${randomSuffix}`;
-  if (!existingIds.includes(candidate)) return candidate;
-  return `${prefix}-${Date.now().toString(36).toUpperCase()}`;
+function generateNextId(prefix: string, _existingIds?: string[]): string {
+  return `${prefix}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
 }
 
 export async function createExpressApp() {
@@ -289,12 +358,29 @@ export async function createExpressApp() {
     next();
   });
 
+  // Lazily load PostgreSQL state on first API request (never runs startup probe on module import)
+  app.use('/api', async (req, res, next) => {
+    if (req.path === '/health' || !usePostgres || pgInitialized) {
+      return next();
+    }
+    try {
+      await ensurePostgresLoaded();
+      next();
+    } catch (error) {
+      console.error('[DEVNAPP Server] Database initialization failed:', error);
+      res.status(503).json({
+        success: false,
+        error: 'Base de données temporairement indisponible.',
+      });
+    }
+  });
+
   // Health check endpoint
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       time: new Date().toISOString(),
-      storage: 'file-json',
+      storage: usePostgres ? 'postgresql-cloudsql' : 'file-json',
       updatedAt: db.updatedAt,
     });
   });
@@ -424,9 +510,70 @@ export async function createExpressApp() {
     });
   });
 
+  app.post('/api/auth/firebase', async (req, res) => {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken) {
+      return res.status(400).json({ success: false, error: 'Jeton Firebase manquant.' });
+    }
+    try {
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      if (!decoded.email) {
+        return res.status(401).json({ success: false, error: 'Compte Google sans adresse email vérifiée.' });
+      }
+      let user = usePostgres
+        ? await linkOrCreateFirebaseUser(decoded.uid, decoded.email, decoded.name)
+        : db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase());
+
+      if (!user) {
+        user = {
+          id: generateNextId('USR'),
+          name: decoded.name || decoded.email.split('@')[0],
+          email: decoded.email.toLowerCase(),
+          role: 'employe',
+          role_id: 'ROLE-008',
+          employee_id: '',
+          active: true,
+          failed_attempts: 0,
+          locked_until: null,
+          must_change_password: false,
+          created_at: new Date().toISOString().split('T')[0],
+        };
+        db.users.push(user);
+        persistDb();
+      } else {
+        const existingIdx = db.users.findIndex((u) => u.id === user!.id);
+        if (existingIdx >= 0) db.users[existingIdx] = user;
+        else db.users.push(user);
+      }
+
+      if (!user.active) {
+        return res.status(403).json({
+          success: false,
+          error: 'Compte utilisateur suspendu. Contactez un administrateur.',
+        });
+      }
+
+      const { token, expiresAt } = issueSessionToken(user.id);
+      const userRole = findRole(user.role_id || user.role, db.roles);
+      return res.json({
+        success: true,
+        token,
+        expiresAt,
+        user: sanitizeUser(user),
+        role: userRole,
+        permissions: userRole ? userRole.permissions : [],
+      });
+    } catch (error) {
+      console.error('[DEVNAPP Auth] Firebase ID token verification failed:', error);
+      return res.status(401).json({ success: false, error: 'Authentification Google invalide.' });
+    }
+  });
+
   app.post('/api/auth/logout', requireAuth, (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
-    activeSessions.delete(auth.tokenId);
+    if (!auth.tokenId.startsWith('fb:')) {
+      activeSessions.delete(auth.tokenId);
+    }
     res.json({ success: true });
   });
 
@@ -733,28 +880,143 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.payrolls[idx] });
   });
 
+  // Quotes (Devis)
+  app.get('/api/quotes', requireAuth, (_req, res) => {
+    res.json({ success: true, data: db.quotes });
+  });
+  app.post('/api/quotes', enforcePermission('manage_quotes'), (req, res) => {
+    const body = req.body || {};
+    if (!body.client_id) {
+      return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
+    }
+    const quote = { ...body, id: body.id || generateNextId('QUO') };
+    db.quotes.unshift(quote);
+    persistDb();
+    res.status(201).json({ success: true, data: quote });
+  });
+  app.put('/api/quotes/:id', enforcePermission('manage_quotes'), (req, res) => {
+    const idx = db.quotes.findIndex((q) => q.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
+    db.quotes[idx] = { ...db.quotes[idx], ...(req.body || {}), id: db.quotes[idx].id };
+    persistDb();
+    res.json({ success: true, data: db.quotes[idx] });
+  });
+
+  // Payments (Paiements)
+  app.get('/api/payments', requireAuth, (_req, res) => {
+    res.json({ success: true, data: db.payments });
+  });
+  app.post('/api/payments', enforcePermission('manage_invoices'), (req, res) => {
+    const body = req.body || {};
+    if (!body.invoice_id || !body.client_id) {
+      return res.status(400).json({ success: false, error: 'invoice_id et client_id sont obligatoires.' });
+    }
+    const payment = { ...body, id: body.id || generateNextId('PAYM') };
+    db.payments.unshift(payment);
+    persistDb();
+    res.status(201).json({ success: true, data: payment });
+  });
+  app.put('/api/payments/:id', enforcePermission('manage_invoices'), (req, res) => {
+    const idx = db.payments.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Paiement introuvable.' });
+    db.payments[idx] = { ...db.payments[idx], ...(req.body || {}), id: db.payments[idx].id };
+    persistDb();
+    res.json({ success: true, data: db.payments[idx] });
+  });
+
+  // Expenses (Charges)
+  app.get('/api/expenses', requireAuth, (_req, res) => {
+    res.json({ success: true, data: db.expenses });
+  });
+  app.post('/api/expenses', enforcePermission('manage_expenses'), (req, res) => {
+    const body = req.body || {};
+    if (!body.libelle) {
+      return res.status(400).json({ success: false, error: 'Le libellé est obligatoire.' });
+    }
+    const expense = { ...body, id: body.id || generateNextId('EXP') };
+    db.expenses.unshift(expense);
+    persistDb();
+    res.status(201).json({ success: true, data: expense });
+  });
+  app.put('/api/expenses/:id', enforcePermission('manage_expenses'), (req, res) => {
+    const idx = db.expenses.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Charge introuvable.' });
+    db.expenses[idx] = { ...db.expenses[idx], ...(req.body || {}), id: db.expenses[idx].id };
+    persistDb();
+    res.json({ success: true, data: db.expenses[idx] });
+  });
+
+  // Daily Reports (Rapports journaliers)
+  app.get('/api/daily-reports', requireAuth, (_req, res) => {
+    res.json({ success: true, data: db.dailyReports });
+  });
+  app.post('/api/daily-reports', enforcePermission('fill_daily_report'), (req, res) => {
+    const body = req.body || {};
+    if (!body.employee_id || !body.date) {
+      return res.status(400).json({ success: false, error: 'employee_id et date sont obligatoires.' });
+    }
+    const report = { ...body, id: body.id || generateNextId('REP') };
+    db.dailyReports.unshift(report);
+    persistDb();
+    res.status(201).json({ success: true, data: report });
+  });
+  app.put('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), (req, res) => {
+    const idx = db.dailyReports.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Rapport introuvable.' });
+    db.dailyReports[idx] = { ...db.dailyReports[idx], ...(req.body || {}), id: db.dailyReports[idx].id };
+    persistDb();
+    res.json({ success: true, data: db.dailyReports[idx] });
+  });
+
+  // Site Visits (Déplacements & visites terrain)
+  app.get('/api/site-visits', requireAuth, (_req, res) => {
+    res.json({ success: true, data: db.siteVisits });
+  });
+  app.post('/api/site-visits', enforcePermission('manage_site_visits'), (req, res) => {
+    const body = req.body || {};
+    if (!body.employee_id || !body.client_id || !body.date) {
+      return res.status(400).json({ success: false, error: 'employee_id, client_id et date sont obligatoires.' });
+    }
+    const visit = { ...body, id: body.id || generateNextId('VIS') };
+    db.siteVisits.unshift(visit);
+    persistDb();
+    res.status(201).json({ success: true, data: visit });
+  });
+  app.put('/api/site-visits/:id', enforcePermission('manage_site_visits'), (req, res) => {
+    const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
+    db.siteVisits[idx] = { ...db.siteVisits[idx], ...(req.body || {}), id: db.siteVisits[idx].id };
+    persistDb();
+    res.json({ success: true, data: db.siteVisits[idx] });
+  });
+
   // Attendance
   app.get('/api/attendance', requireAuth, (_req, res) => {
     res.json({ success: true, data: db.attendanceRecords });
   });
   app.post('/api/attendance', enforcePermission('manage_team_reports'), (req, res) => {
     const body = req.body || {};
-    if (!body.employee_id || !body.date || !body.statut) {
-      return res.status(400).json({ success: false, error: 'employee_id, date et statut sont obligatoires.' });
+    const statusValue = body.status || body.statut;
+    if (!body.employee_id || !body.date || !statusValue) {
+      return res.status(400).json({ success: false, error: 'employee_id, date et status sont obligatoires.' });
     }
+    const normalizedRecord = {
+      ...body,
+      status: statusValue,
+    };
     const existingIdx = db.attendanceRecords.findIndex(
       (r) => r.employee_id === body.employee_id && r.date === body.date
     );
     if (existingIdx >= 0) {
       db.attendanceRecords[existingIdx] = {
         ...db.attendanceRecords[existingIdx],
-        ...body,
+        ...normalizedRecord,
         id: db.attendanceRecords[existingIdx].id,
       };
       persistDb();
       return res.json({ success: true, data: db.attendanceRecords[existingIdx] });
     }
-    const record = { ...body, id: body.id || generateNextId('ATT', db.attendanceRecords.map((r) => r.id)) };
+    const record = { ...normalizedRecord, id: body.id || generateNextId('ATT') };
     db.attendanceRecords.unshift(record);
     persistDb();
     res.status(201).json({ success: true, data: record });

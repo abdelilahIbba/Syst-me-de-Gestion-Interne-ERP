@@ -1,0 +1,222 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import {
+  boolean,
+  doublePrecision,
+  integer,
+  jsonb,
+  pgTable,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const roles = pgTable('roles', {
+  id: text('id').primaryKey(),
+  key: text('key').notNull().unique(),
+  name: text('name').notNull(),
+  description: text('description').notNull().default(''),
+  isSystem: boolean('is_system').notNull().default(false),
+  permissions: jsonb('permissions').$type<string[]>().notNull().default([]),
+  badgeColor: text('badge_color'),
+  createdAt: text('created_at'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const users = pgTable('users', {
+  id: text('id').primaryKey(),
+  firebaseUid: text('firebase_uid').unique(),
+  employeeId: text('employee_id').notNull().default(''),
+  email: text('email').notNull().unique(),
+  name: text('name').notNull(),
+  passwordHash: text('password_hash'),
+  role: text('role').notNull().default('employe'),
+  roleId: text('role_id'),
+  active: boolean('active').notNull().default(true),
+  failedAttempts: integer('failed_attempts').notNull().default(0),
+  lockedUntil: text('locked_until'),
+  mustChangePassword: boolean('must_change_password').notNull().default(false),
+  lastLogin: text('last_login'),
+  createdAt: text('created_at'),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const settings = pgTable('settings', {
+  id: integer('id').primaryKey(),
+  data: jsonb('data').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const counters = pgTable('counters', {
+  id: integer('id').primaryKey(),
+  invoice: integer('invoice').notNull().default(4),
+  quote: integer('quote').notNull().default(1),
+  creditNote: integer('credit_note').notNull().default(0),
+  contract: integer('contract').notNull().default(3),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const employees = pgTable('employees', {
+  id: text('id').primaryKey(),
+  matricule: text('matricule').notNull(),
+  nom: text('nom').notNull(),
+  prenom: text('prenom').notNull(),
+  email: text('email').notNull().default(''),
+  poste: text('poste').notNull().default(''),
+  statut: text('statut').notNull().default('actif'),
+  salaireBrutBase: doublePrecision('salaire_brut_base').notNull().default(0),
+  salaireNetBase: doublePrecision('salaire_net_base').notNull().default(0),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const employeeHistory = pgTable('employee_history', {
+  id: text('id').primaryKey(),
+  employeeId: text('employee_id').notNull(),
+  date: text('date').notNull().default(''),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const payrolls = pgTable('payrolls', {
+  id: text('id').primaryKey(),
+  employeeId: text('employee_id').notNull(),
+  mois: text('mois').notNull(),
+  statut: text('statut').notNull().default('brouillon'),
+  netAPayer: doublePrecision('net_a_payer').notNull().default(0),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const clients = pgTable('clients', {
+  id: text('id').primaryKey(),
+  codeClient: text('code_client').notNull(),
+  raisonSociale: text('raison_sociale').notNull(),
+  ice: text('ice').notNull().default(''),
+  ville: text('ville').notNull().default(''),
+  statut: text('statut').notNull().default('actif'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const projects = pgTable('projects', {
+  id: text('id').primaryKey(),
+  clientId: text('client_id').notNull(),
+  nomSysteme: text('nom_systeme').notNull(),
+  statut: text('statut').notNull().default('en cours'),
+  prixVenteHt: doublePrecision('prix_vente_ht').notNull().default(0),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const contracts = pgTable('contracts', {
+  id: text('id').primaryKey(),
+  numeroContrat: text('numero_contrat').notNull(),
+  clientId: text('client_id').notNull(),
+  projectId: text('project_id').notNull().default(''),
+  statut: text('statut').notNull().default('actif'),
+  montantHt: doublePrecision('montant_ht').notNull().default(0),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const invoices = pgTable('invoices', {
+  id: text('id').primaryKey(),
+  numero: text('numero').notNull(),
+  clientId: text('client_id').notNull(),
+  type: text('type').notNull().default('vente'),
+  dateEmission: text('date_emission').notNull().default(''),
+  totalTtc: doublePrecision('total_ttc').notNull().default(0),
+  resteAPayer: doublePrecision('reste_a_payer').notNull().default(0),
+  statut: text('statut').notNull().default('brouillon'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const quotes = pgTable('quotes', {
+  id: text('id').primaryKey(),
+  numero: text('numero').notNull(),
+  clientId: text('client_id').notNull(),
+  dateEmission: text('date_emission').notNull().default(''),
+  totalTtc: doublePrecision('total_ttc').notNull().default(0),
+  statut: text('statut').notNull().default('brouillon'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const payments = pgTable('payments', {
+  id: text('id').primaryKey(),
+  invoiceId: text('invoice_id').notNull(),
+  clientId: text('client_id').notNull(),
+  datePaiement: text('date_paiement').notNull().default(''),
+  montant: doublePrecision('montant').notNull().default(0),
+  statut: text('statut').notNull().default('encaisse'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const expenseCategories = pgTable('expense_categories', {
+  id: text('id').primaryKey(),
+  nom: text('nom').notNull(),
+  type: text('type').notNull().default('variable'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const expenses = pgTable('expenses', {
+  id: text('id').primaryKey(),
+  date: text('date').notNull().default(''),
+  categorieId: text('categorie_id').notNull().default(''),
+  libelle: text('libelle').notNull().default(''),
+  montantTtc: doublePrecision('montant_ttc').notNull().default(0),
+  statut: text('statut').notNull().default('en attente'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const dailyReports = pgTable('daily_reports', {
+  id: text('id').primaryKey(),
+  employeeId: text('employee_id').notNull(),
+  date: text('date').notNull(),
+  statut: text('statut').notNull().default('brouillon'),
+  heuresTotal: doublePrecision('heures_total').notNull().default(0),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const attendanceRecords = pgTable('attendance_records', {
+  id: text('id').primaryKey(),
+  employeeId: text('employee_id').notNull(),
+  date: text('date').notNull(),
+  status: text('status').notNull(),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const siteVisits = pgTable('site_visits', {
+  id: text('id').primaryKey(),
+  employeeId: text('employee_id').notNull(),
+  clientId: text('client_id').notNull(),
+  date: text('date').notNull(),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: text('id').primaryKey(),
+  horodatage: text('horodatage').notNull(),
+  userId: text('user_id').notNull().default(''),
+  action: text('action').notNull(),
+  tableName: text('table_name').notNull(),
+  enregistrementId: text('enregistrement_id').notNull().default(''),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at').defaultNow(),
+});
+
+export const appStateMeta = pgTable('app_state_meta', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});

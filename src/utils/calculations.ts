@@ -531,35 +531,7 @@ export function calculateMonthlyProjectProfitability(params: {
     empRates.set(e.id, e.hourly_cost || 150);
   });
 
-  // Baseline monthly distributed values to reflect historical project milestones
-  // (e.g. ERP MaroTech delivered in Oct 2025/Feb 2026, Gourmet POS delivered in Dec 2025/Jul 2026)
-  const baselineRevenueByMonthAndProj: Record<string, Record<string, number>> = {
-    '2026-01': { 'PRJ-001': 15000, 'PRJ-002': 8000 },
-    '2026-02': { 'PRJ-001': 144000, 'PRJ-002': 0 },
-    '2026-03': { 'PRJ-001': 8000, 'PRJ-003': 12000 },
-    '2026-04': { 'PRJ-001': 10000, 'PRJ-002': 5000 },
-    '2026-05': { 'PRJ-001': 12000, 'PRJ-003': 15000 },
-    '2026-06': { 'PRJ-002': 9000, 'PRJ-003': 20000 },
-    '2026-07': { 'PRJ-002': 30000, 'PRJ-001': 6000 },
-    '2026-08': { 'PRJ-001': 7000, 'PRJ-003': 18000 },
-    '2026-09': { 'PRJ-003': 36000, 'PRJ-002': 4000 },
-    '2026-10': { 'PRJ-001': 12000, 'PRJ-002': 10000, 'PRJ-003': 25000, 'PRJ-004': 15000 },
-    '2026-11': { 'PRJ-001': 18000, 'PRJ-004': 22000 },
-  };
-
-  const baselineLaborByMonthAndProj: Record<string, Record<string, { hours: number; cost: number }>> = {
-    '2026-01': { 'PRJ-001': { hours: 25, cost: 4500 }, 'PRJ-002': { hours: 15, cost: 2200 } },
-    '2026-02': { 'PRJ-001': { hours: 40, cost: 7200 }, 'PRJ-002': { hours: 10, cost: 1500 } },
-    '2026-03': { 'PRJ-001': { hours: 20, cost: 3600 }, 'PRJ-003': { hours: 30, cost: 5400 } },
-    '2026-04': { 'PRJ-001': { hours: 18, cost: 3200 }, 'PRJ-002': { hours: 12, cost: 1800 } },
-    '2026-05': { 'PRJ-001': { hours: 22, cost: 3900 }, 'PRJ-003': { hours: 35, cost: 6300 } },
-    '2026-06': { 'PRJ-002': { hours: 20, cost: 3000 }, 'PRJ-003': { hours: 40, cost: 7200 } },
-    '2026-07': { 'PRJ-002': { hours: 35, cost: 5250 }, 'PRJ-001': { hours: 15, cost: 2700 } },
-    '2026-08': { 'PRJ-001': { hours: 16, cost: 2880 }, 'PRJ-003': { hours: 32, cost: 5760 } },
-    '2026-09': { 'PRJ-003': { hours: 45, cost: 8100 }, 'PRJ-002': { hours: 10, cost: 1500 } },
-    '2026-10': { 'PRJ-001': { hours: 28, cost: 5040 }, 'PRJ-002': { hours: 22, cost: 3300 }, 'PRJ-003': { hours: 38, cost: 6840 }, 'PRJ-004': { hours: 25, cost: 4500 } },
-    '2026-11': { 'PRJ-001': { hours: 20, cost: 3600 }, 'PRJ-004': { hours: 35, cost: 6300 } },
-  };
+  // Real profitability is computed exclusively from persisted payments, daily reports, and site visits.
 
   return activeMonths.map((m) => {
     const monthNum = m.split('-')[1];
@@ -604,30 +576,7 @@ export function calculateMonthlyProjectProfitability(params: {
       }
     });
 
-    // If month has baseline entries, ensure baseline minimums for smooth trend comparison
-    const baseRevMap = baselineRevenueByMonthAndProj[m] || {};
-    const baseLaborMap = baselineLaborByMonthAndProj[m] || {};
-
-    if (projectId === 'all') {
-      const baseRevTotal = Object.values(baseRevMap).reduce((acc, v) => acc + v, 0);
-      if (revenus === 0) revenus = baseRevTotal;
-
-      const baseLaborTotalCost = Object.values(baseLaborMap).reduce((acc, v) => acc + v.cost, 0);
-      const baseLaborTotalHours = Object.values(baseLaborMap).reduce((acc, v) => acc + v.hours, 0);
-      if (coutsMainOeuvre === 0) {
-        coutsMainOeuvre = baseLaborTotalCost;
-        heuresProd = baseLaborTotalHours;
-      }
-    } else {
-      const baseRev = baseRevMap[projectId] || 0;
-      if (revenus === 0) revenus = baseRev;
-
-      const baseLabor = baseLaborMap[projectId];
-      if (coutsMainOeuvre === 0 && baseLabor) {
-        coutsMainOeuvre = baseLabor.cost;
-        heuresProd = baseLabor.hours;
-      }
-    }
+    // Values strictly reflect actual persisted records without mocked baselines.
 
     const couts = round2(coutsMainOeuvre + coutsDeplacement);
     const beneficeNet = round2(revenus - couts);

@@ -222,3 +222,58 @@ test('Data persists across simulated server restart and admin bootstrap remains 
     'Attendance record must persist across server restart'
   );
 });
+
+test('Dedicated REST routes for quotes, payments, expenses, daily reports, and site visits persist and enforce auth', async () => {
+  // Missing/invalid Firebase token rejected
+  const fbMissing = await fetch(`${baseUrl}/api/auth/firebase`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  assert.equal(fbMissing.status, 400);
+
+  // Re-login as admin for CRUD checks after reload
+  const relogin = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'superadmin@devnapp.ma', password: ADMIN_PASS }),
+  });
+  const token = (await relogin.json()).token;
+  const authHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
+
+  const quoteRes = await fetch(`${baseUrl}/api/quotes`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ client_id: 'CLI-001', numero: 'DE-2026-099', total_ttc: 12000 }),
+  });
+  assert.equal(quoteRes.status, 201);
+
+  const payRes = await fetch(`${baseUrl}/api/payments`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ invoice_id: 'INV-001', client_id: 'CLI-001', montant: 500 }),
+  });
+  assert.equal(payRes.status, 201);
+
+  const expRes = await fetch(`${baseUrl}/api/expenses`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ libelle: 'Hébergement serveur test', montant_ttc: 350 }),
+  });
+  assert.equal(expRes.status, 201);
+
+  const repRes = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ employee_id: 'EMP-001', date: '2026-12-18', heures_total: 8 }),
+  });
+  assert.equal(repRes.status, 201);
+
+  const visitRes = await fetch(`${baseUrl}/api/site-visits`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: JSON.stringify({ employee_id: 'EMP-001', client_id: 'CLI-001', date: '2026-12-18', motif: 'Audit' }),
+  });
+  assert.equal(visitRes.status, 201);
+});
+

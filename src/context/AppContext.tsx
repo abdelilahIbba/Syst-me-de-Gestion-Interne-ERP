@@ -70,6 +70,7 @@ import {
   upsertGroupAttendanceBatch,
 } from '../utils/attendance';
 import { canDeleteClientSafely } from '../utils/clientImport';
+import { signInWithGoogle } from '../lib/firebase';
 
 interface AppContextType {
   currentUser: User;
@@ -79,6 +80,7 @@ interface AppContextType {
   bootstrapAdminEmail: string;
   setupAdmin: (password: string, confirmPassword: string) => Promise<{ success: boolean; user?: User; error?: string }>;
   login: (email: string, password: string) => Promise<{ success: boolean; user?: User; error?: string }>;
+  loginWithGoogle: () => Promise<{ success: boolean; user?: User; error?: string }>;
   logout: () => Promise<void>;
   refreshAuthData: () => Promise<void>;
   users: User[];
@@ -475,6 +477,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     await loadAuthorizedData(token, authedUser.role, roles);
     logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, email: authedUser.email });
     return { success: true, user: authedUser };
+  };
+
+  // Authenticate with Google via Firebase Auth and verify ID token server-side
+  const loginWithGoogle = async (): Promise<{ success: boolean; user?: User; error?: string }> => {
+    try {
+      const cred = await signInWithGoogle();
+      const idToken = await cred.user.getIdToken();
+      const res = await apiRequest<{ token?: string; user?: User }>('/api/auth/firebase', {
+        method: 'POST',
+        body: JSON.stringify({ idToken }),
+      }, null);
+      if (!res.ok || !res.data.success || !res.data.token || !res.data.user) {
+        return { success: false, error: res.data.error || 'Authentification Google refusée.' };
+      }
+      const token = res.data.token;
+      const authedUser = res.data.user;
+      setSessionToken(token);
+      setCurrentUser(authedUser);
+      setIsAuthenticated(true);
+      setNeedsAdminSetup(false);
+      await loadAuthorizedData(token, authedUser.role, roles);
+      logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, provider: 'google' });
+      return { success: true, user: authedUser };
+    } catch (err) {
+      return { success: false, error: (err as Error)?.message || 'Connexion Google annulée ou indisponible.' };
+    }
   };
 
   const logout = async () => {
@@ -1209,7 +1237,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const creditNum = `AV-${year}-${String(nextNum).padStart(4, '0')}`;
 
     const creditAmount = Math.min(amount, origin.total_ttc);
-    const amountHt = round2(creditAmount / 1.20);
+    const vatRate = Number.isFinite(origin.taux_tva) ? Number(origin.taux_tva) : Number(settings.default_vat_rate) || 20;
+    const amountHt = round2(creditAmount / (1 + vatRate / 100));
     const tva = round2(creditAmount - amountHt);
 
     const creditInvoice: Invoice = {
@@ -1581,6 +1610,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         bootstrapAdminEmail,
         setupAdmin,
         login,
+        loginWithGoogle,
         logout,
         refreshAuthData,
         users,
