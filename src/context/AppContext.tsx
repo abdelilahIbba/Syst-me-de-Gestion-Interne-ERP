@@ -69,8 +69,9 @@ import {
   GroupAttendanceEntry,
   upsertGroupAttendanceBatch,
 } from '../utils/attendance';
-import { canDeleteClientSafely } from '../utils/clientImport';
+import { canDeleteClientSafely } from '../utils/clientDelete';
 import { signInWithGoogle } from '../lib/firebase';
+import { apiUrl } from '../lib/apiBase';
 
 interface AppContextType {
   currentUser: User;
@@ -257,7 +258,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (token) {
       headers.Authorization = `Bearer ${token}`;
     }
-    const response = await fetch(url, { ...options, headers });
+    const response = await fetch(apiUrl(url), { ...options, headers });
     let data: any = {};
     try {
       data = await response.json();
@@ -398,7 +399,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     let active = true;
     const checkBootstrap = async () => {
       try {
-        const res = await fetch('/api/auth/bootstrap-status');
+        const res = await fetch(apiUrl('/api/auth/bootstrap-status'));
         if (res.ok) {
           const data = await res.json();
           if (active) {

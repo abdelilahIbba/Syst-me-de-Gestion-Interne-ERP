@@ -3,31 +3,32 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/Header';
 import { Sidebar, NavItemKey } from './components/Sidebar';
-import { DashboardView } from './components/DashboardView';
-import { EmployeesView } from './components/EmployeesView';
-import { PayrollView } from './components/PayrollView';
-import { ClientsView } from './components/ClientsView';
-import { ProjectsView } from './components/ProjectsView';
-import { ContractsView } from './components/ContractsView';
-import { InvoicesView } from './components/InvoicesView';
-import { QuotesView } from './components/QuotesView';
-import { RemindersView } from './components/RemindersView';
-import { ExpensesView } from './components/ExpensesView';
-import { DailyReportView } from './components/DailyReportView';
-import { TeamReportsView } from './components/TeamReportsView';
-import { SiteVisitsView } from './components/SiteVisitsView';
-import { ReportsExportsView } from './components/ReportsExportsView';
-import { UsersAdminView } from './components/UsersAdminView';
-import { SettingsView } from './components/SettingsView';
-import { AuditLogView } from './components/AuditLogView';
-import { GoogleSheetsModal } from './components/GoogleSheetsModal';
 import { MobileDeviceSimulator } from './components/MobileDeviceSimulator';
-import { LoginModal } from './components/LoginModal';
 import { AuthGate } from './components/AuthGate';
+
+const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })));
+const EmployeesView = lazy(() => import('./components/EmployeesView').then((m) => ({ default: m.EmployeesView })));
+const PayrollView = lazy(() => import('./components/PayrollView').then((m) => ({ default: m.PayrollView })));
+const ClientsView = lazy(() => import('./components/ClientsView').then((m) => ({ default: m.ClientsView })));
+const ProjectsView = lazy(() => import('./components/ProjectsView').then((m) => ({ default: m.ProjectsView })));
+const ContractsView = lazy(() => import('./components/ContractsView').then((m) => ({ default: m.ContractsView })));
+const InvoicesView = lazy(() => import('./components/InvoicesView').then((m) => ({ default: m.InvoicesView })));
+const QuotesView = lazy(() => import('./components/QuotesView').then((m) => ({ default: m.QuotesView })));
+const RemindersView = lazy(() => import('./components/RemindersView').then((m) => ({ default: m.RemindersView })));
+const ExpensesView = lazy(() => import('./components/ExpensesView').then((m) => ({ default: m.ExpensesView })));
+const DailyReportView = lazy(() => import('./components/DailyReportView').then((m) => ({ default: m.DailyReportView })));
+const TeamReportsView = lazy(() => import('./components/TeamReportsView').then((m) => ({ default: m.TeamReportsView })));
+const SiteVisitsView = lazy(() => import('./components/SiteVisitsView').then((m) => ({ default: m.SiteVisitsView })));
+const ReportsExportsView = lazy(() => import('./components/ReportsExportsView').then((m) => ({ default: m.ReportsExportsView })));
+const UsersAdminView = lazy(() => import('./components/UsersAdminView').then((m) => ({ default: m.UsersAdminView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const AuditLogView = lazy(() => import('./components/AuditLogView').then((m) => ({ default: m.AuditLogView })));
+const GoogleSheetsModal = lazy(() => import('./components/GoogleSheetsModal').then((m) => ({ default: m.GoogleSheetsModal })));
+const LoginModal = lazy(() => import('./components/LoginModal').then((m) => ({ default: m.LoginModal })));
 import { I18nProvider, useI18n } from './context/I18nContext';
 import { TranslationKey } from './i18n/translations';
 import { canAccessNav, hasPermission } from './utils/rbac';
@@ -173,7 +174,13 @@ function MainLayout() {
                 </p>
               </div>
             ) : (
-              <>
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center py-16">
+                    <Loader2 className="w-5 h-5 text-[#0284C7] animate-spin" />
+                  </div>
+                }
+              >
                 {currentTab === 'dashboard' && <DashboardView onNavigate={handleSelectTab} />}
                 {currentTab === 'employees' && <EmployeesView />}
                 {currentTab === 'payroll' && <PayrollView />}
@@ -191,23 +198,31 @@ function MainLayout() {
                 {currentTab === 'users_admin' && <UsersAdminView />}
                 {currentTab === 'settings' && <SettingsView />}
                 {currentTab === 'audit_log' && <AuditLogView />}
-              </>
+              </Suspense>
             )}
           </div>
         </main>
       </div>
 
       {/* Login / Session Switcher Modal */}
-      <LoginModal
-        isOpen={isLoginModalOpen}
-        onClose={() => setIsLoginModalOpen(false)}
-      />
+      {isLoginModalOpen && (
+        <Suspense fallback={null}>
+          <LoginModal
+            isOpen={isLoginModalOpen}
+            onClose={() => setIsLoginModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Google Sheets Architecture & Anti-Injection Modal */}
-      <GoogleSheetsModal
-        isOpen={isSheetsModalOpen}
-        onClose={() => setIsSheetsModalOpen(false)}
-      />
+      {isSheetsModalOpen && (
+        <Suspense fallback={null}>
+          <GoogleSheetsModal
+            isOpen={isSheetsModalOpen}
+            onClose={() => setIsSheetsModalOpen(false)}
+          />
+        </Suspense>
+      )}
 
       {/* Mobile App Simulator (Section 14) */}
       <MobileDeviceSimulator

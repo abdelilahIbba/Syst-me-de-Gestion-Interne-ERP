@@ -4,6 +4,7 @@
  */
 
 import express, { Request, Response, NextFunction } from 'express';
+import cors from 'cors';
 import { createServer as createViteServer } from 'vite';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -17,7 +18,7 @@ import {
   findRole,
   normalizeRoleKey,
 } from './src/utils/rbac.ts';
-import { canDeleteClientSafely } from './src/utils/clientImport.ts';
+import { canDeleteClientSafely } from './src/utils/clientDelete.ts';
 import { Role, User, PermissionKey, Client } from './src/types/index.ts';
 import {
   COLLECTION_WRITE_PERMISSIONS,
@@ -47,8 +48,45 @@ const SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const VALID_PERMISSION_SET = new Set<string>(ALL_PERMISSION_KEYS);
 
-// Session signing secret from env with ephemeral CSPRNG fallback
+// Session signing secret from env with ephemeral CSPRNG fallback (dev/test only; required in production)
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+export const DEFAULT_ALLOWED_ORIGINS = [
+  'https://abdelilahibba.github.io',
+  'http://localhost:8085',
+  'http://localhost:9000',
+];
+
+export const REQUIRED_PRODUCTION_ENV_VARS = [
+  'SQL_HOST',
+  'SQL_USER',
+  'SQL_PASSWORD',
+  'SQL_DB_NAME',
+  'SESSION_SECRET',
+] as const;
+
+export function getAllowedOrigins(rawEnv?: string): string[] {
+  const source = rawEnv !== undefined ? rawEnv : process.env.ALLOWED_ORIGINS;
+  if (!source || !source.trim()) {
+    return [...DEFAULT_ALLOWED_ORIGINS];
+  }
+  return source
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter((o) => Boolean(o) && o !== '*');
+}
+
+export function getMissingProductionEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  return REQUIRED_PRODUCTION_ENV_VARS.filter((name) => !env[name] || !String(env[name]).trim());
+}
+
+export function validateProductionEnv(env: NodeJS.ProcessEnv = process.env): void {
+  if (env.NODE_ENV !== 'production') return;
+  const missing = getMissingProductionEnv(env);
+  if (missing.length > 0) {
+    throw new Error(`Missing required production environment variables: ${missing.join(', ')}`);
+  }
+}
 
 interface SessionRecord {
   userId: string;
@@ -159,15 +197,16 @@ function getEnvAdminPasswordHash(): string | undefined {
   return envPass ? hashPassword(envPass) : undefined;
 }
 
-// --- Persistent Backend Store (Cloud SQL PostgreSQL in prod/dev runtime, isolated file store for offline tests) ---
-let usePostgres = isPostgresConfigured();
+// --- Persistent Backend Store (Cloud SQL PostgreSQL in prod/dev runtime, isolated file store for non-production offline tests only) ---
+let usePostgres = isPostgresConfigured() || process.env.NODE_ENV === 'production';
 let pgInitialized = false;
 let pgInitPromise: Promise<void> | null = null;
 let pgWriteQueue: Promise<void> = Promise.resolve();
 let currentStorePath = resolveStorePath();
-let db: PersistedDatabase = usePostgres
-  ? createSeedDatabase(getEnvAdminPasswordHash())
-  : loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
+let db: PersistedDatabase =
+  usePostgres || process.env.NODE_ENV === 'production'
+    ? createSeedDatabase(getEnvAdminPasswordHash())
+    : loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
 let activeSessions = new Map<string, SessionRecord>();
 
 async function ensurePostgresLoaded(): Promise<void> {
@@ -347,7 +386,26 @@ function generateNextId(prefix: string, _existingIds?: string[]): string {
 }
 
 export async function createExpressApp() {
+  validateProductionEnv();
   const app = express();
+  const allowedOrigins = new Set(getAllowedOrigins());
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin) return callback(null, false);
+        const normalized = origin.trim().replace(/\/+$/, '');
+        if (allowedOrigins.has(normalized)) {
+          return callback(null, normalized);
+        }
+        return callback(null, false);
+      },
+      credentials: false,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Authorization', 'Content-Type'],
+    })
+  );
+
   // Increased limit to support compressed base64 receipt images and full ERP sync snapshots
   app.use(express.json({ limit: '10mb' }));
 
@@ -1503,6 +1561,12 @@ export async function createExpressApp() {
 }
 
 async function startServer() {
+  try {
+    validateProductionEnv();
+  } catch (err) {
+    console.error(`[DEVNAPP ERP Server] ${(err as Error).message}`);
+    process.exit(1);
+  }
   const app = await createExpressApp();
   const PORT = Number(process.env.PORT) || 3000;
 
@@ -1520,7 +1584,8 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[DEVNAPP ERP Server] listening on http://localhost:${PORT} (store: ${currentStorePath})`);
+    const backendMode = usePostgres ? 'postgresql-cloudsql' : `file-json:${currentStorePath}`;
+    console.log(`[DEVNAPP ERP Server] listening on http://0.0.0.0:${PORT} (storage: ${backendMode})`);
   });
 }
 

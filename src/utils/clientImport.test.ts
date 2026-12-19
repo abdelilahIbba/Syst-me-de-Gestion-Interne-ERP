@@ -5,7 +5,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canDeleteClientSafely, parseClientImportRows } from './clientImport.ts';
+import { parseClientImportRows } from './clientImport.ts';
+import { canDeleteClientSafely } from './clientDelete.ts';
 import { Client, Contract, Invoice, Project } from '../types/index.ts';
 
 const existingClients: Client[] = [

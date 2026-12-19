@@ -4,7 +4,7 @@
  */
 
 import * as XLSX from 'xlsx';
-import { Client, ClientStatus, ClientType, Contract, Invoice, Project } from '../types';
+import { Client, ClientStatus, ClientType } from '../types';
 import { sanitizeForSheet } from './calculations';
 
 export const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -307,30 +307,4 @@ export function downloadClientImportTemplate(format: 'xlsx' | 'csv') {
   } else {
     XLSX.writeFile(workbook, 'modele_import_clients_devnapp.xlsx');
   }
-}
-
-/**
- * Checks whether a client can be safely deleted without orphaning linked commercial records.
- */
-export function canDeleteClientSafely(
-  clientId: string,
-  projects: Project[],
-  contracts: Contract[],
-  invoices: Invoice[]
-): {
-  allowed: boolean;
-  counts: { projects: number; contracts: number; invoices: number };
-} {
-  const projectCount = projects.filter((p) => p.client_id === clientId).length;
-  const contractCount = contracts.filter((c) => c.client_id === clientId).length;
-  const invoiceCount = invoices.filter((i) => i.client_id === clientId).length;
-
-  return {
-    allowed: projectCount === 0 && contractCount === 0 && invoiceCount === 0,
-    counts: {
-      projects: projectCount,
-      contracts: contractCount,
-      invoices: invoiceCount,
-    },
-  };
 }

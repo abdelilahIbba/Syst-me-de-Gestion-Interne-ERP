@@ -3,12 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, Suspense, lazy } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Client, ClientType, ClientStatus } from '../types';
 import { formatDH, round2 } from '../utils/calculations';
-import { ClientImportModal } from './ClientImportModal';
+
+const ClientImportModal = lazy(() =>
+  import('./ClientImportModal').then((m) => ({ default: m.ClientImportModal }))
+);
 import {
   Search,
   Plus,
@@ -779,16 +782,20 @@ export const ClientsView: React.FC = () => {
       )}
 
       {/* CSV / Excel Import Modal */}
-      <ClientImportModal
-        isOpen={isImportModalOpen}
-        onClose={() => setIsImportModalOpen(false)}
-        onImported={(res) => {
-          showFeedback(
-            'success',
-            t('clients.import.successMsg', { imported: res.imported, skipped: res.skipped })
-          );
-        }}
-      />
+      {isImportModalOpen && (
+        <Suspense fallback={null}>
+          <ClientImportModal
+            isOpen={isImportModalOpen}
+            onClose={() => setIsImportModalOpen(false)}
+            onImported={(res) => {
+              showFeedback(
+                'success',
+                t('clients.import.successMsg', { imported: res.imported, skipped: res.skipped })
+              );
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
