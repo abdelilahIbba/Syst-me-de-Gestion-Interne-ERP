@@ -146,6 +146,11 @@ const en = {
   'login.featureFinance': 'Invoicing, payments & Moroccan payroll',
   'login.featureOps': 'Clients, projects & maintenance contracts',
   'login.featureField': 'Daily team reports & site visits',
+  'pwa.installLabel': 'Install app',
+  'pwa.iosTitle': 'Install on iPhone / iPad',
+  'pwa.iosStepShare': '1. Tap the Share button in Safari.',
+  'pwa.iosStepAdd': '2. Choose "Add to Home Screen".',
+  'pwa.closeGuide': 'Got it',
 
   // Auth Gate, First-Run Setup & Password Reset
   'auth.setupTitle': 'Initial Administrator Setup',
@@ -1290,6 +1295,11 @@ const ar: Record<TranslationKey, string> = {
   'login.featureFinance': 'الفوترة والمدفوعات والرواتب المغربية',
   'login.featureOps': 'العملاء والمشاريع وعقود الصيانة',
   'login.featureField': 'التقارير اليومية وزيارات المواقع',
+  'pwa.installLabel': 'تثبيت التطبيق',
+  'pwa.iosTitle': 'التثبيت على iPhone / iPad',
+  'pwa.iosStepShare': '1. اضغط على زر المشاركة في Safari.',
+  'pwa.iosStepAdd': '2. اختر "إضافة إلى الشاشة الرئيسية".',
+  'pwa.closeGuide': 'حسنًا',
 
   // Auth Gate, First-Run Setup & Password Reset
   'auth.setupTitle': 'إعداد المسؤول الأولي',
@@ -2432,6 +2442,11 @@ const fr: Record<TranslationKey, string> = {
   'login.featureFinance': 'Facturation, paiements et paie marocaine',
   'login.featureOps': 'Clients, projets et contrats de maintenance',
   'login.featureField': 'Rapports journaliers et visites terrain',
+  'pwa.installLabel': 'Installer l’application',
+  'pwa.iosTitle': 'Installer sur iPhone / iPad',
+  'pwa.iosStepShare': '1. Appuyez sur le bouton Partager dans Safari.',
+  'pwa.iosStepAdd': '2. Choisissez « Sur l’écran d’accueil ».',
+  'pwa.closeGuide': 'Compris',
 
   // Auth Gate, First-Run Setup & Password Reset
   'auth.setupTitle': 'Configuration initiale de l’administrateur',

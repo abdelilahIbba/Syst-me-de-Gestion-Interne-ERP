@@ -7,6 +7,7 @@ import React from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { canAccessNav, hasPermission } from '../utils/rbac';
+import { PWAInstallButton } from './PWAInstallButton';
 import {
   LayoutDashboard,
   Users,
@@ -250,6 +251,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 <span className="truncate">{t('header.mobileApp')}</span>
               </button>
             )}
+
+            <PWAInstallButton />
           </div>
         )}
       </nav>
