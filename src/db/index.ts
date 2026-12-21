@@ -39,6 +39,8 @@ export const createPool = () => {
       max: 10,
       idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 15000,
+      statement_timeout: 15000,
+      query_timeout: 15000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10000,
     });

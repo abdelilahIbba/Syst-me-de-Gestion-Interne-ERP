@@ -7,6 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { AppSettings } from '../types';
+import { toSafeImageSrc } from '../utils/safeUrl';
 import {
   UserManagementSection,
   RoleManagementSection,
@@ -129,7 +130,7 @@ export const SettingsView: React.FC = () => {
                 </div>
                 <div className="flex items-center gap-2.5 bg-[#0B1733] px-3 py-1 rounded-xl border border-[#1E3566]">
                   <img
-                    src={form.logo_url}
+                    src={toSafeImageSrc(form.logo_url) || '/assets/aistudio/devnappLogo_10b7b539.jpg'}
                     alt="DEVNAPP SARL"
                     className="w-5 h-5 object-contain rounded"
                   />

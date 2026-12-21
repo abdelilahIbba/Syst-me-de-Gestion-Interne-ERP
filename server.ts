@@ -41,7 +41,13 @@ import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
   LOCKOUT_DURATION_MS,
+  RATE_LIMIT_CONFIG,
+  PAYLOAD_LIMIT_CONFIG,
   createRateLimiter,
+  withTimeout,
+  isReceiptUrlWithinLimit,
+  validateSyncPayloadLimits,
+  applyOptionalPagination,
   evaluateAccountLock,
   validateSheetsWebhookUrlStrict,
   isSuperAdminRole,
@@ -53,6 +59,24 @@ import {
   filterBootstrapForUser,
   mergeCollectionRowsById,
 } from './server/security.ts';
+import {
+  isValidBadgeColor,
+  stripDangerousKeys,
+  validateAttendanceFields,
+  validateClientFields,
+  validateContractFields,
+  validateDailyReportFields,
+  validateEmployeeFields,
+  validateExpenseFields,
+  validateInvoiceFields,
+  validatePaymentFields,
+  validatePayrollFields,
+  validateProjectFields,
+  validateQuoteFields,
+  validateSettingsPatch,
+  validateSiteVisitFields,
+  validateSyncCollectionRows,
+} from './server/validation.ts';
 
 const GENERIC_LOGIN_ERROR = 'Identifiants invalides.';
 
@@ -367,7 +391,7 @@ function extractBearerToken(req: Request): string {
  */
 export const requireAuth = async (req: Request, res: Response, next: NextFunction) => {
   const token = extractBearerToken(req);
-  if (!token) {
+  if (!token || token.length > PAYLOAD_LIMIT_CONFIG.maxIdTokenLength) {
     return res.status(401).json({
       success: false,
       error: 'Authentification requise : session invalide ou expirée.',
@@ -392,7 +416,10 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
   // 2) Try Firebase Auth Google ID token (only valid when token has 3 JWT segments)
   if (token.split('.').length === 3) {
     try {
-      const decoded = await adminAuth.verifyIdToken(token);
+      const decoded = await withTimeout(
+        adminAuth.verifyIdToken(token),
+        PAYLOAD_LIMIT_CONFIG.firebaseVerifyTimeoutMs
+      );
       if (
         decoded.email &&
         decoded.email_verified === true &&
@@ -465,7 +492,23 @@ function generateNextId(prefix: string, _existingIds?: string[]): string {
 export async function createExpressApp() {
   validateProductionEnv();
   const app = express();
-  const allowedOrigins = new Set(getAllowedOrigins());
+  app.disable('x-powered-by');
+  const isProdRuntime = process.env.NODE_ENV === 'production';
+  const hasExplicitOrigins = Boolean((process.env.ALLOWED_ORIGINS || '').trim());
+  const runtimeOrigins =
+    isProdRuntime && !hasExplicitOrigins
+      ? getAllowedOrigins().filter((o) => !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(o))
+      : getAllowedOrigins();
+  const allowedOrigins = new Set(runtimeOrigins);
+  const rawTrustProxy = (process.env.TRUST_PROXY || '').trim();
+  if (rawTrustProxy) {
+    const parsedHops = Number(rawTrustProxy);
+    if (Number.isInteger(parsedHops) && parsedHops >= 0 && parsedHops <= 5) {
+      app.set('trust proxy', parsedHops);
+    } else if (rawTrustProxy === 'loopback' || rawTrustProxy === 'linklocal' || rawTrustProxy === 'uniquelocal') {
+      app.set('trust proxy', rawTrustProxy);
+    }
+  }
 
   app.use(
     cors({
@@ -483,53 +526,110 @@ export async function createExpressApp() {
     })
   );
 
-  // Increased limit to support compressed base64 receipt images and full ERP sync snapshots
-  app.use(express.json({ limit: '10mb' }));
-
-  // Basic security headers for API responses (avoid X-Frame-Options because app runs in preview iframe)
-  app.use((_req, res, next) => {
+  // Safe baseline security headers (omit X-Frame-Options so preview iframe stays functional)
+  app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    if (
+      process.env.NODE_ENV === 'production' &&
+      (req.secure || req.headers['x-forwarded-proto'] === 'https')
+    ) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     next();
   });
 
+  // Prevent browsers/proxies from caching sensitive API responses or auth payloads
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  const userOrIpKey = (req: Request) => (req as AuthenticatedRequest).auth?.user.id || req.ip || 'unknown';
+
+  const healthLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.health,
+  });
   const apiGeneralLimiter = createRateLimiter({
-    windowMs: 60 * 1000,
-    max: 300,
+    ...RATE_LIMIT_CONFIG.apiGeneral,
+  });
+  const bootstrapStatusLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.bootstrapStatus,
   });
   const loginIpLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 30,
+    ...RATE_LIMIT_CONFIG.loginIp,
     message: 'Trop de tentatives de connexion. Réessayez dans quelques minutes.',
   });
   const loginEmailLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
+    ...RATE_LIMIT_CONFIG.loginEmail,
     keyGenerator: (req) => {
       const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
-      return `${req.ip || 'unknown'}:${email}`;
+      return `${req.ip || 'unknown'}:${email.slice(0, PAYLOAD_LIMIT_CONFIG.maxEmailLength)}`;
     },
     message: 'Trop de tentatives de connexion pour ce compte. Réessayez dans quelques minutes.',
   });
   const firebaseLoginLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 20,
+    ...RATE_LIMIT_CONFIG.firebaseLogin,
     message: 'Trop de tentatives de connexion Google. Réessayez dans quelques minutes.',
   });
   const setupLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 5,
+    ...RATE_LIMIT_CONFIG.setup,
     message: 'Trop de tentatives de configuration initiale. Réessayez plus tard.',
   });
-  const sheetsSyncLimiter = createRateLimiter({
-    windowMs: 15 * 60 * 1000,
-    max: 10,
-    keyGenerator: (req) => (req as AuthenticatedRequest).auth?.user.id || req.ip || 'unknown',
+  const erpBootstrapIpLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.erpBootstrapIp,
+    message: 'Trop de chargements initiaux depuis cette adresse. Veuillez patienter.',
+  });
+  const erpBootstrapUserLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.erpBootstrapUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop de chargements initiaux demandés. Veuillez patienter.',
+  });
+  const erpSyncIpLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.erpSyncIp,
+    message: 'Trop de synchronisations depuis cette adresse. Veuillez patienter.',
+  });
+  const erpSyncUserLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.erpSyncUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop de synchronisations demandées. Veuillez patienter quelques secondes.',
+  });
+  const sheetsSyncIpLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.sheetsSyncIp,
+    message: 'Trop de synchronisations externes depuis cette adresse. Veuillez patienter.',
+  });
+  const sheetsSyncUserLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.sheetsSyncUser,
+    keyGenerator: userOrIpKey,
     message: 'Trop de synchronisations demandées. Veuillez patienter.',
   });
+  const auditLogAppendLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.auditLogAppendUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop d’événements d’audit envoyés. Veuillez patienter.',
+  });
+  const passwordResetLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.passwordResetUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop de réinitialisations de mot de passe. Veuillez patienter.',
+  });
+  const userWriteLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.userWriteUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop de modifications de comptes utilisateurs. Veuillez patienter.',
+  });
+  const workflowActionLimiter = createRateLimiter({
+    ...RATE_LIMIT_CONFIG.workflowActionUser,
+    keyGenerator: userOrIpKey,
+    message: 'Trop d’actions sensibles demandées. Veuillez patienter.',
+  });
 
+  // Rate limit before parsing JSON bodies so flooded requests fail fast
   app.use('/api', (req, res, next) => {
-    if (req.path === '/health') return next();
+    if (req.path === '/health') return healthLimiter(req, res, next);
     return apiGeneralLimiter(req, res, next);
   });
 
@@ -550,14 +650,47 @@ export async function createExpressApp() {
     }
   });
 
-  // Health check endpoint
+  // Route-scoped JSON payload limits; authenticate before buffering large sync or receipt bodies
+  const jsonDefault = express.json({ limit: PAYLOAD_LIMIT_CONFIG.defaultJson });
+  const jsonSiteVisit = express.json({ limit: PAYLOAD_LIMIT_CONFIG.siteVisitJson });
+  const jsonSync = express.json({ limit: PAYLOAD_LIMIT_CONFIG.syncJson });
+
+  app.use('/api/erp/sync', erpSyncIpLimiter, requireAuth, erpSyncUserLimiter, jsonSync);
+  app.use('/api/site-visits', requireAuth, jsonSiteVisit);
+  app.use('/api', jsonDefault);
+
+  // Safe JSON parsing / payload-size error responses (no internal parser stacks)
+  app.use((err: { type?: string; status?: number }, _req: Request, res: Response, next: NextFunction) => {
+    if (!err) return next();
+    if (err.type === 'entity.too.large' || err.status === 413) {
+      return res.status(413).json({
+        success: false,
+        error: 'Charge utile trop volumineuse.',
+      });
+    }
+    if (err.type === 'entity.parse.failed' || err.status === 400) {
+      return res.status(400).json({
+        success: false,
+        error: 'Format JSON invalide.',
+      });
+    }
+    return next(err);
+  });
+
+  // Track in-flight Google Sheets webhook syncs to prevent concurrent duplicate outbound floods
+  const inFlightSheetsSync = new Set<string>();
+
+  // Health check endpoint (minimal metadata in production)
   app.get('/api/health', (_req, res) => {
-    res.json({
+    const payload: Record<string, string> = {
       status: 'ok',
       time: new Date().toISOString(),
-      storage: usePostgres ? 'postgresql-cloudsql' : 'file-json',
-      updatedAt: db.updatedAt,
-    });
+    };
+    if (process.env.NODE_ENV !== 'production') {
+      payload.storage = usePostgres ? 'postgresql-cloudsql' : 'file-json';
+      payload.updatedAt = db.updatedAt;
+    }
+    res.json(payload);
   });
 
   // --- FIRST-RUN ADMIN BOOTSTRAP ---
@@ -566,11 +699,10 @@ export async function createExpressApp() {
     return process.env.ALLOW_RUNTIME_ADMIN_SETUP === 'true' || Boolean((process.env.SETUP_TOKEN || '').trim());
   };
 
-  app.get('/api/auth/bootstrap-status', (_req, res) => {
+  app.get('/api/auth/bootstrap-status', bootstrapStatusLimiter, (_req, res) => {
     res.json({
       success: true,
       needsSetup: isSetupNeeded() && isRuntimeSetupAllowed(),
-      envConfigured: Boolean(getEnvAdminPassword()),
     });
   });
 
@@ -601,10 +733,14 @@ export async function createExpressApp() {
     }
 
     const { password, confirmPassword } = req.body || {};
-    if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+    if (
+      typeof password !== 'string' ||
+      password.length < MIN_PASSWORD_LENGTH ||
+      password.length > PAYLOAD_LIMIT_CONFIG.maxPasswordLength
+    ) {
       return res.status(400).json({
         success: false,
-        error: `Le mot de passe administrateur doit contenir au moins ${MIN_PASSWORD_LENGTH} caractères.`,
+        error: `Le mot de passe administrateur doit contenir entre ${MIN_PASSWORD_LENGTH} et ${PAYLOAD_LIMIT_CONFIG.maxPasswordLength} caractères.`,
       });
     }
     if (confirmPassword !== undefined && password !== confirmPassword) {
@@ -654,6 +790,12 @@ export async function createExpressApp() {
     const { email, password } = req.body || {};
     if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
       return res.status(400).json({ success: false, error: 'Email et mot de passe obligatoires.' });
+    }
+    if (
+      email.trim().length > PAYLOAD_LIMIT_CONFIG.maxEmailLength ||
+      password.length > PAYLOAD_LIMIT_CONFIG.maxPasswordLength
+    ) {
+      return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
     }
 
     const user = db.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
@@ -736,8 +878,14 @@ export async function createExpressApp() {
     if (!idToken) {
       return res.status(400).json({ success: false, error: 'Jeton Firebase manquant.' });
     }
+    if (idToken.length > PAYLOAD_LIMIT_CONFIG.maxIdTokenLength) {
+      return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
+    }
     try {
-      const decoded = await adminAuth.verifyIdToken(idToken);
+      const decoded = await withTimeout(
+        adminAuth.verifyIdToken(idToken),
+        PAYLOAD_LIMIT_CONFIG.firebaseVerifyTimeoutMs
+      );
       if (
         !decoded.email ||
         decoded.email_verified !== true ||
@@ -806,7 +954,7 @@ export async function createExpressApp() {
   });
 
   // --- ERP BOOTSTRAP & ATOMIC SYNC API ---
-  app.get('/api/erp/bootstrap', requireAuth, (req, res) => {
+  app.get('/api/erp/bootstrap', erpBootstrapIpLimiter, requireAuth, erpBootstrapUserLimiter, (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     res.json({
       success: true,
@@ -820,6 +968,10 @@ export async function createExpressApp() {
     const payload = req.body;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ success: false, error: 'Charge utile de synchronisation invalide.' });
+    }
+    const batchCheck = validateSyncPayloadLimits(payload as Record<string, unknown>);
+    if (!batchCheck.valid) {
+      return res.status(400).json({ success: false, error: batchCheck.error });
     }
 
     if ('auditLogs' in payload) {
@@ -862,7 +1014,11 @@ export async function createExpressApp() {
           });
         }
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          const incomingSettings = value as Record<string, unknown>;
+          const settingsCheck = validateSettingsPatch(value as Record<string, unknown>);
+          if (!settingsCheck.valid) {
+            return res.status(400).json({ success: false, error: settingsCheck.error });
+          }
+          const incomingSettings = settingsCheck.sanitized;
           if (
             typeof incomingSettings.sheets_webhook_url === 'string' &&
             incomingSettings.sheets_webhook_url.trim() !== ''
@@ -895,6 +1051,10 @@ export async function createExpressApp() {
           staged.counters = nextCounters;
         }
       } else if (key === 'dailyReports' && Array.isArray(value)) {
+        const contentCheck = validateSyncCollectionRows(key, value);
+        if (!contentCheck.valid) {
+          return res.status(400).json({ success: false, error: contentCheck.error });
+        }
         if (callerIsAdmin) {
           staged.dailyReports = mergeCollectionRowsById(db.dailyReports, value);
         } else if (ownEmployeeId) {
@@ -916,6 +1076,19 @@ export async function createExpressApp() {
                 error: 'Accès refusé à ce rapport journalier.',
               });
             }
+            const triesValidate = rec.statut === 'validé' && existing?.statut !== 'validé';
+            const triesManagerNote =
+              rec.commentaire_manager !== undefined &&
+              rec.commentaire_manager !== (existing?.commentaire_manager ?? undefined);
+            const triesValidePar =
+              rec.valide_par !== undefined &&
+              rec.valide_par !== (existing?.valide_par ?? undefined);
+            if (triesValidate || triesManagerNote || triesValidePar) {
+              return res.status(403).json({
+                success: false,
+                error: 'Seul un responsable peut valider ou annoter un rapport journalier.',
+              });
+            }
           }
           staged.dailyReports = mergeCollectionRowsById(db.dailyReports, value);
         } else {
@@ -925,6 +1098,10 @@ export async function createExpressApp() {
           });
         }
       } else if (key === 'siteVisits' && Array.isArray(value)) {
+        const contentCheck = validateSyncCollectionRows(key, value);
+        if (!contentCheck.valid) {
+          return res.status(400).json({ success: false, error: contentCheck.error });
+        }
         if (callerIsAdmin) {
           staged.siteVisits = mergeCollectionRowsById(db.siteVisits, value);
         } else if (ownEmployeeId) {
@@ -960,6 +1137,10 @@ export async function createExpressApp() {
             success: false,
             error: `Remplacement de la collection "${key}" réservé aux administrateurs.`,
           });
+        }
+        const contentCheck = validateSyncCollectionRows(key, value);
+        if (!contentCheck.valid) {
+          return res.status(400).json({ success: false, error: contentCheck.error });
         }
         const existingRows = Array.isArray((db as any)[key]) ? (db as any)[key] : [];
         staged[key] = mergeCollectionRowsById(existingRows, value);
@@ -1011,25 +1192,32 @@ export async function createExpressApp() {
         'manage_quotes',
         'manage_reminders',
       ].some((p) => hasPermission(auth.user.role, p as PermissionKey, db.roles));
-      if (fullAccess) {
-        return res.json({ success: true, data: db.clients });
-      }
-      const minimal = db.clients.map((c) => ({
-        ...c,
-        ice: '',
-        if: '',
-        rc: '',
-        email: '',
-        telephone: '',
-        adresse: '',
-        notes: '',
-      }));
-      res.json({ success: true, data: minimal });
+      const rows = fullAccess
+        ? db.clients
+        : db.clients.map((c) => ({
+            ...c,
+            ice: '',
+            if: '',
+            rc: '',
+            email: '',
+            telephone: '',
+            adresse: '',
+            notes: '',
+          }));
+      const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+      if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+      return res.json(
+        page.paginated
+          ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+          : { success: true, data: page.data }
+      );
     }
   );
 
   app.post('/api/clients', enforcePermission('manage_clients'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateClientFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const raisonSociale = typeof body.raison_sociale === 'string' ? body.raison_sociale.trim() : '';
     if (!raisonSociale) {
       return res.status(400).json({ success: false, error: 'La raison sociale est obligatoire.' });
@@ -1047,7 +1235,11 @@ export async function createExpressApp() {
       });
     }
 
-    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : generateNextId('CLI', db.clients.map((c) => c.id));
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.clients.some((c) => c.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un client avec cet identifiant existe déjà.' });
+    }
+    const id = requestedId || generateNextId('CLI', db.clients.map((c) => c.id));
     const nextCode =
       typeof body.code_client === 'string' && body.code_client.trim()
         ? body.code_client.trim()
@@ -1057,7 +1249,7 @@ export async function createExpressApp() {
       id,
       code_client: nextCode,
       raison_sociale: raisonSociale,
-      type: body.type || 'entreprise',
+      type: (body.type as Client['type']) || 'société',
       ice,
       if: typeof body.if === 'string' ? body.if.trim() : '',
       rc: typeof body.rc === 'string' ? body.rc.trim() : '',
@@ -1067,9 +1259,9 @@ export async function createExpressApp() {
       email: typeof body.email === 'string' ? body.email.trim() : '',
       adresse: typeof body.adresse === 'string' ? body.adresse.trim() : '',
       ville: typeof body.ville === 'string' && body.ville.trim() ? body.ville.trim() : 'Casablanca',
-      statut: body.statut || 'actif',
+      statut: (body.statut as Client['statut']) || 'actif',
       commercial_id: typeof body.commercial_id === 'string' ? body.commercial_id.trim() : '',
-      date_creation: typeof body.date_creation === 'string' ? body.date_creation.trim() : new Date().toISOString().split('T')[0],
+      date_creation: typeof body.date_creation === 'string' && body.date_creation.trim() ? body.date_creation.trim() : new Date().toISOString().split('T')[0],
       notes: typeof body.notes === 'string' ? body.notes.trim() : '',
     };
 
@@ -1087,7 +1279,9 @@ export async function createExpressApp() {
     if (!target) {
       return res.status(404).json({ success: false, error: 'Client introuvable.' });
     }
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateClientFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const idx = db.clients.indexOf(target);
     const prevClient = { ...target };
     const updatedClient: Client = { ...target };
@@ -1163,11 +1357,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.projects });
   });
   app.post('/api/projects', enforcePermission('manage_projects'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id || !body.nom_systeme) {
       return res.status(400).json({ success: false, error: 'client_id et nom_systeme sont obligatoires.' });
     }
-    const project = { ...body, id: body.id || generateNextId('PRJ', db.projects.map((p) => p.id)) };
+    const validCheck = validateProjectFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.projects.some((p) => p.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un projet avec cet identifiant existe déjà.' });
+    }
+    const project = { ...(body as any), id: requestedId || generateNextId('PRJ', db.projects.map((p) => p.id)) };
     db.projects.unshift(project);
     const saved = await persistOrRespondError(res, () => {
       db.projects = db.projects.filter((p) => p.id !== project.id);
@@ -1178,8 +1378,11 @@ export async function createExpressApp() {
   app.put('/api/projects/:id', enforcePermission('manage_projects'), async (req, res) => {
     const idx = db.projects.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Projet introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateProjectFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.projects[idx];
-    db.projects[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.projects[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.projects[idx] = prev;
     });
@@ -1192,11 +1395,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.contracts });
   });
   app.post('/api/contracts', enforcePermission('manage_contracts'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
-    const contract = { ...body, id: body.id || generateNextId('CTR', db.contracts.map((c) => c.id)) };
+    const validCheck = validateContractFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.contracts.some((c) => c.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un contrat avec cet identifiant existe déjà.' });
+    }
+    const contract = { ...(body as any), id: requestedId || generateNextId('CTR', db.contracts.map((c) => c.id)) };
     db.contracts.unshift(contract);
     const saved = await persistOrRespondError(res, () => {
       db.contracts = db.contracts.filter((c) => c.id !== contract.id);
@@ -1207,8 +1416,11 @@ export async function createExpressApp() {
   app.put('/api/contracts/:id', enforcePermission('manage_contracts'), async (req, res) => {
     const idx = db.contracts.findIndex((c) => c.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateContractFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.contracts[idx];
-    db.contracts[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.contracts[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.contracts[idx] = prev;
     });
@@ -1217,15 +1429,27 @@ export async function createExpressApp() {
   });
 
   // Invoices
-  app.get('/api/invoices', enforcePermission('manage_invoices', 'manage_reminders', 'cancel_extras', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.invoices });
+  app.get('/api/invoices', enforcePermission('manage_invoices', 'manage_reminders', 'cancel_extras', 'view_reports_exports'), (req, res) => {
+    const page = applyOptionalPagination(db.invoices, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/invoices', enforcePermission('manage_invoices'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
-    const invoice = { ...body, id: body.id || generateNextId('INV', db.invoices.map((i) => i.id)) };
+    const validCheck = validateInvoiceFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.invoices.some((i) => i.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Une facture avec cet identifiant existe déjà.' });
+    }
+    const invoice = { ...(body as any), id: requestedId || generateNextId('INV', db.invoices.map((i) => i.id)) };
     db.invoices.unshift(invoice);
     const saved = await persistOrRespondError(res, () => {
       db.invoices = db.invoices.filter((i) => i.id !== invoice.id);
@@ -1236,8 +1460,11 @@ export async function createExpressApp() {
   app.put('/api/invoices/:id', enforcePermission('manage_invoices'), async (req, res) => {
     const idx = db.invoices.findIndex((i) => i.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateInvoiceFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.invoices[idx];
-    db.invoices[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.invoices[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.invoices[idx] = prev;
     });
@@ -1273,11 +1500,17 @@ export async function createExpressApp() {
     }
   );
   app.post('/api/employees', enforcePermission('manage_employees'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.nom || !body.prenom) {
       return res.status(400).json({ success: false, error: 'Nom et prénom sont obligatoires.' });
     }
-    const employee = { ...body, id: body.id || generateNextId('EMP', db.employees.map((e) => e.id)) };
+    const validCheck = validateEmployeeFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.employees.some((e) => e.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un employé avec cet identifiant existe déjà.' });
+    }
+    const employee = { ...(body as any), id: requestedId || generateNextId('EMP', db.employees.map((e) => e.id)) };
     db.employees.push(employee);
     const saved = await persistOrRespondError(res, () => {
       db.employees = db.employees.filter((e) => e.id !== employee.id);
@@ -1288,8 +1521,11 @@ export async function createExpressApp() {
   app.put('/api/employees/:id', enforcePermission('manage_employees'), async (req, res) => {
     const idx = db.employees.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Employé introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateEmployeeFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.employees[idx];
-    db.employees[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.employees[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.employees[idx] = prev;
     });
@@ -1302,11 +1538,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.payrolls });
   });
   app.post('/api/payrolls', enforcePermission('manage_payroll'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.employee_id || !body.mois) {
       return res.status(400).json({ success: false, error: 'employee_id et mois sont obligatoires.' });
     }
-    const payroll = { ...body, id: body.id || generateNextId('PAY', db.payrolls.map((p) => p.id)) };
+    const validCheck = validatePayrollFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.payrolls.some((p) => p.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un bulletin de paie avec cet identifiant existe déjà.' });
+    }
+    const payroll = { ...(body as any), id: requestedId || generateNextId('PAY', db.payrolls.map((p) => p.id)) };
     db.payrolls.unshift(payroll);
     const saved = await persistOrRespondError(res, () => {
       db.payrolls = db.payrolls.filter((p) => p.id !== payroll.id);
@@ -1317,8 +1559,11 @@ export async function createExpressApp() {
   app.put('/api/payrolls/:id', enforcePermission('manage_payroll'), async (req, res) => {
     const idx = db.payrolls.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Bulletin de paie introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validatePayrollFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.payrolls[idx];
-    db.payrolls[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.payrolls[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.payrolls[idx] = prev;
     });
@@ -1331,11 +1576,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.quotes });
   });
   app.post('/api/quotes', enforcePermission('manage_quotes'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
-    const quote = { ...body, id: body.id || generateNextId('QUO') };
+    const validCheck = validateQuoteFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.quotes.some((q) => q.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un devis avec cet identifiant existe déjà.' });
+    }
+    const quote = { ...(body as any), id: requestedId || generateNextId('QUO') };
     db.quotes.unshift(quote);
     const saved = await persistOrRespondError(res, () => {
       db.quotes = db.quotes.filter((q) => q.id !== quote.id);
@@ -1346,8 +1597,11 @@ export async function createExpressApp() {
   app.put('/api/quotes/:id', enforcePermission('manage_quotes'), async (req, res) => {
     const idx = db.quotes.findIndex((q) => q.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateQuoteFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.quotes[idx];
-    db.quotes[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.quotes[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.quotes[idx] = prev;
     });
@@ -1360,11 +1614,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.payments });
   });
   app.post('/api/payments', enforcePermission('manage_invoices'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.invoice_id || !body.client_id) {
       return res.status(400).json({ success: false, error: 'invoice_id et client_id sont obligatoires.' });
     }
-    const payment = { ...body, id: body.id || generateNextId('PAYM') };
+    const validCheck = validatePaymentFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.payments.some((p) => p.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un paiement avec cet identifiant existe déjà.' });
+    }
+    const payment = { ...(body as any), id: requestedId || generateNextId('PAYM') };
     db.payments.unshift(payment);
     const saved = await persistOrRespondError(res, () => {
       db.payments = db.payments.filter((p) => p.id !== payment.id);
@@ -1375,8 +1635,11 @@ export async function createExpressApp() {
   app.put('/api/payments/:id', enforcePermission('manage_invoices'), async (req, res) => {
     const idx = db.payments.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Paiement introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validatePaymentFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.payments[idx];
-    db.payments[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.payments[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.payments[idx] = prev;
     });
@@ -1389,11 +1652,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.expenses });
   });
   app.post('/api/expenses', enforcePermission('manage_expenses'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.libelle) {
       return res.status(400).json({ success: false, error: 'Le libellé est obligatoire.' });
     }
-    const expense = { ...body, id: body.id || generateNextId('EXP') };
+    const validCheck = validateExpenseFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.expenses.some((e) => e.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Une charge avec cet identifiant existe déjà.' });
+    }
+    const expense = { ...(body as any), id: requestedId || generateNextId('EXP') };
     db.expenses.unshift(expense);
     const saved = await persistOrRespondError(res, () => {
       db.expenses = db.expenses.filter((e) => e.id !== expense.id);
@@ -1404,8 +1673,11 @@ export async function createExpressApp() {
   app.put('/api/expenses/:id', enforcePermission('manage_expenses'), async (req, res) => {
     const idx = db.expenses.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Charge introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateExpenseFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.expenses[idx];
-    db.expenses[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.expenses[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.expenses[idx] = prev;
     });
@@ -1419,23 +1691,45 @@ export async function createExpressApp() {
     const canSeeAll =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
-    if (canSeeAll) {
-      return res.json({ success: true, data: db.dailyReports });
-    }
     const ownId = (auth.user.employee_id || '').trim();
-    res.json({ success: true, data: ownId ? db.dailyReports.filter((r) => r.employee_id === ownId) : [] });
+    const rows = canSeeAll
+      ? db.dailyReports
+      : ownId
+        ? db.dailyReports.filter((r) => r.employee_id === ownId)
+        : [];
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/daily-reports', enforcePermission('fill_daily_report'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.employee_id || !body.date) {
       return res.status(400).json({ success: false, error: 'employee_id et date sont obligatoires.' });
     }
+    const validCheck = validateDailyReportFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const canManageTeam = hasPermission(auth.user.role, 'manage_team_reports', db.roles);
-    if (!canManageTeam && body.employee_id !== auth.user.employee_id) {
+    const ownId = (auth.user.employee_id || '').trim();
+    if (!canManageTeam && (!ownId || String(body.employee_id).trim() !== ownId)) {
       return res.status(403).json({ success: false, error: 'Vous ne pouvez saisir que votre propre rapport journalier.' });
     }
-    const report = { ...body, id: body.id || generateNextId('REP') };
+    if (!canManageTeam && (body.statut === 'validé' || body.valide_par !== undefined || body.commentaire_manager !== undefined)) {
+      return res.status(403).json({ success: false, error: 'Seul un responsable peut valider ou annoter un rapport journalier.' });
+    }
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.dailyReports.some((r) => r.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Un rapport avec cet identifiant existe déjà.' });
+    }
+    const report = {
+      ...(body as any),
+      id: requestedId || generateNextId('REP'),
+      employee_id: canManageTeam ? String(body.employee_id).trim() : ownId,
+    };
     db.dailyReports.unshift(report);
     const saved = await persistOrRespondError(res, () => {
       db.dailyReports = db.dailyReports.filter((r) => r.id !== report.id);
@@ -1448,15 +1742,27 @@ export async function createExpressApp() {
     const idx = db.dailyReports.findIndex((r) => r.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Rapport introuvable.' });
     const canManageTeam = hasPermission(auth.user.role, 'manage_team_reports', db.roles);
-    if (!canManageTeam && db.dailyReports[idx].employee_id !== auth.user.employee_id) {
+    const ownId = (auth.user.employee_id || '').trim();
+    const prev = db.dailyReports[idx];
+    if (!canManageTeam && (!ownId || prev.employee_id !== ownId)) {
       return res.status(403).json({ success: false, error: 'Accès refusé à ce rapport journalier.' });
     }
-    const prev = db.dailyReports[idx];
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateDailyReportFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    if (
+      !canManageTeam &&
+      ((body.statut === 'validé' && prev.statut !== 'validé') ||
+        (body.valide_par !== undefined && body.valide_par !== prev.valide_par) ||
+        (body.commentaire_manager !== undefined && body.commentaire_manager !== prev.commentaire_manager))
+    ) {
+      return res.status(403).json({ success: false, error: 'Seul un responsable peut valider ou annoter un rapport journalier.' });
+    }
     db.dailyReports[idx] = {
       ...prev,
-      ...(req.body || {}),
+      ...(body as any),
       id: prev.id,
-      employee_id: canManageTeam ? (req.body?.employee_id || prev.employee_id) : prev.employee_id,
+      employee_id: canManageTeam ? (body.employee_id || prev.employee_id) : prev.employee_id,
     };
     const saved = await persistOrRespondError(res, () => {
       db.dailyReports[idx] = prev;
@@ -1472,25 +1778,47 @@ export async function createExpressApp() {
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
-    if (canSeeAll) {
-      return res.json({ success: true, data: db.siteVisits });
-    }
     const ownId = (auth.user.employee_id || '').trim();
-    res.json({ success: true, data: ownId ? db.siteVisits.filter((v) => v.employee_id === ownId) : [] });
+    const rows = canSeeAll
+      ? db.siteVisits
+      : ownId
+        ? db.siteVisits.filter((v) => v.employee_id === ownId)
+        : [];
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/site-visits', enforcePermission('manage_site_visits'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.employee_id || !body.client_id || !body.date) {
       return res.status(400).json({ success: false, error: 'employee_id, client_id et date sont obligatoires.' });
     }
+    if (!isReceiptUrlWithinLimit(body.justificatif_url)) {
+      return res.status(413).json({ success: false, error: 'Justificatif trop volumineux.' });
+    }
+    const validCheck = validateSiteVisitFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const canManageTeam =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles);
-    if (!canManageTeam && body.employee_id !== auth.user.employee_id) {
+    const ownId = (auth.user.employee_id || '').trim();
+    if (!canManageTeam && (!ownId || String(body.employee_id).trim() !== ownId)) {
       return res.status(403).json({ success: false, error: 'Vous ne pouvez enregistrer que vos propres déplacements.' });
     }
-    const visit = { ...body, id: body.id || generateNextId('VIS') };
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.siteVisits.some((v) => v.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Une visite avec cet identifiant existe déjà.' });
+    }
+    const visit = {
+      ...(body as any),
+      id: requestedId || generateNextId('VIS'),
+      employee_id: canManageTeam ? String(body.employee_id).trim() : ownId,
+    };
     db.siteVisits.unshift(visit);
     const saved = await persistOrRespondError(res, () => {
       db.siteVisits = db.siteVisits.filter((v) => v.id !== visit.id);
@@ -1502,18 +1830,25 @@ export async function createExpressApp() {
     const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    if (!isReceiptUrlWithinLimit(body.justificatif_url)) {
+      return res.status(413).json({ success: false, error: 'Justificatif trop volumineux.' });
+    }
+    const validCheck = validateSiteVisitFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const canManageTeam =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles);
-    if (!canManageTeam && db.siteVisits[idx].employee_id !== auth.user.employee_id) {
+    const ownId = (auth.user.employee_id || '').trim();
+    const prev = db.siteVisits[idx];
+    if (!canManageTeam && (!ownId || prev.employee_id !== ownId)) {
       return res.status(403).json({ success: false, error: 'Accès refusé à cette visite terrain.' });
     }
-    const prev = db.siteVisits[idx];
     db.siteVisits[idx] = {
       ...prev,
-      ...(req.body || {}),
+      ...(body as any),
       id: prev.id,
-      employee_id: canManageTeam ? (req.body?.employee_id || prev.employee_id) : prev.employee_id,
+      employee_id: canManageTeam ? (body.employee_id || prev.employee_id) : prev.employee_id,
     };
     const saved = await persistOrRespondError(res, () => {
       db.siteVisits[idx] = prev;
@@ -1528,20 +1863,30 @@ export async function createExpressApp() {
     const canSeeAll =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
-    if (canSeeAll) {
-      return res.json({ success: true, data: db.attendanceRecords });
-    }
     const ownId = (auth.user.employee_id || '').trim();
-    res.json({ success: true, data: ownId ? db.attendanceRecords.filter((a) => a.employee_id === ownId) : [] });
+    const rows = canSeeAll
+      ? db.attendanceRecords
+      : ownId
+        ? db.attendanceRecords.filter((a) => a.employee_id === ownId)
+        : [];
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/attendance', enforcePermission('manage_team_reports'), async (req, res) => {
-    const body = req.body || {};
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const statusValue = body.status || body.statut;
     if (!body.employee_id || !body.date || !statusValue) {
       return res.status(400).json({ success: false, error: 'employee_id, date et status sont obligatoires.' });
     }
+    const validCheck = validateAttendanceFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const normalizedRecord = {
-      ...body,
+      ...(body as any),
       status: statusValue,
     };
     const existingIdx = db.attendanceRecords.findIndex(
@@ -1571,8 +1916,11 @@ export async function createExpressApp() {
   app.put('/api/attendance/:id', enforcePermission('manage_team_reports'), async (req, res) => {
     const idx = db.attendanceRecords.findIndex((r) => r.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Pointage introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const validCheck = validateAttendanceFields(body);
+    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.attendanceRecords[idx];
-    db.attendanceRecords[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    db.attendanceRecords[idx] = { ...prev, ...(body as any), id: prev.id };
     const saved = await persistOrRespondError(res, () => {
       db.attendanceRecords[idx] = prev;
     });
@@ -1591,14 +1939,19 @@ export async function createExpressApp() {
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
       return res.status(400).json({ success: false, error: 'Paramètres invalides.' });
     }
-    if (typeof req.body.sheets_webhook_url === 'string' && req.body.sheets_webhook_url.trim() !== '') {
-      const check = await validateSheetsWebhookUrlStrict(req.body.sheets_webhook_url.trim());
+    const settingsCheck = validateSettingsPatch(req.body as Record<string, unknown>);
+    if (!settingsCheck.valid) {
+      return res.status(400).json({ success: false, error: settingsCheck.error });
+    }
+    const sanitizedSettings = settingsCheck.sanitized;
+    if (typeof sanitizedSettings.sheets_webhook_url === 'string' && sanitizedSettings.sheets_webhook_url.trim() !== '') {
+      const check = await validateSheetsWebhookUrlStrict(sanitizedSettings.sheets_webhook_url.trim());
       if (!check.valid) {
         return res.status(400).json({ success: false, error: `URL webhook refusée : ${check.reason}` });
       }
     }
     const prevSettings = db.settings;
-    db.settings = { ...prevSettings, ...req.body };
+    db.settings = { ...prevSettings, ...sanitizedSettings };
     const saved = await persistOrRespondError(res, () => {
       db.settings = prevSettings;
     });
@@ -1606,11 +1959,17 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.settings });
   });
 
-  // Audit logs (read-only to clients except constrained append endpoint)
-  app.get('/api/audit-logs', enforcePermission('view_audit_log', 'manage_settings', 'manage_users'), (_req, res) => {
-    res.json({ success: true, data: db.auditLogs });
+  // Audit logs (read-only to clients except constrained, rate-limited, retention-capped append endpoint)
+  app.get('/api/audit-logs', enforcePermission('view_audit_log', 'manage_settings', 'manage_users'), (req, res) => {
+    const page = applyOptionalPagination(db.auditLogs, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
-  app.post('/api/audit-logs', requireAuth, async (req, res) => {
+  app.post('/api/audit-logs', requireAuth, auditLogAppendLimiter, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const body = req.body || {};
     const entry = {
@@ -1625,23 +1984,37 @@ export async function createExpressApp() {
       nouveau: null,
       ip: req.ip || 'server',
     };
-    db.auditLogs.unshift(entry);
+    const prevAuditLogs = db.auditLogs;
+    db.auditLogs = [entry, ...prevAuditLogs].slice(0, PAYLOAD_LIMIT_CONFIG.maxAuditLogsStored);
     const saved = await persistOrRespondError(res, () => {
-      db.auditLogs = db.auditLogs.filter((l) => l.id !== entry.id);
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
     res.status(201).json({ success: true, data: entry });
   });
 
   // --- REAL EXTERNAL INTEGRATIONS PROXY ---
-  app.post('/api/integrations/sheets-sync', enforcePermission('manage_settings'), sheetsSyncLimiter, async (req, res) => {
-    const auth = (req as AuthenticatedRequest).auth!;
-    const requestedUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : undefined;
-    const savedUrl = (db.settings.sheets_webhook_url || '').trim();
-    const rawWebhookUrl = requestedUrl !== undefined ? requestedUrl : savedUrl;
+  app.post(
+    '/api/integrations/sheets-sync',
+    sheetsSyncIpLimiter,
+    enforcePermission('manage_settings'),
+    sheetsSyncUserLimiter,
+    async (req, res) => {
+      const auth = (req as AuthenticatedRequest).auth!;
+      if (inFlightSheetsSync.has(auth.user.id)) {
+        res.setHeader('Retry-After', '5');
+        return res.status(429).json({
+          success: false,
+          mode: 'error',
+          error: 'Une synchronisation Google Sheets est déjà en cours. Veuillez patienter.',
+        });
+      }
+      const requestedUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : undefined;
+      const savedUrl = (db.settings.sheets_webhook_url || '').trim();
+      const rawWebhookUrl = requestedUrl !== undefined ? requestedUrl : savedUrl;
 
-    // Always flush the current server database first
-    if (!(await persistOrRespondError(res))) return;
+      // Always flush the current server database first
+      if (!(await persistOrRespondError(res))) return;
 
     const counts = {
       clients: db.clients.length,
@@ -1696,6 +2069,7 @@ export async function createExpressApp() {
       });
     }
 
+    inFlightSheetsSync.add(auth.user.id);
     try {
       const response = await fetch(validation.parsed!.toString(), {
         method: 'POST',
@@ -1718,7 +2092,7 @@ export async function createExpressApp() {
             attendanceRecords: db.attendanceRecords,
           },
         }),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(PAYLOAD_LIMIT_CONFIG.externalFetchTimeoutMs),
       });
 
       if (!response.ok) {
@@ -1748,6 +2122,8 @@ export async function createExpressApp() {
         counts,
         error: 'Échec de connexion au webhook Google Sheets.',
       });
+    } finally {
+      inFlightSheetsSync.delete(auth.user.id);
     }
   });
 
@@ -1756,13 +2132,23 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.users.map(sanitizeUser) });
   });
 
-  app.post('/api/users', enforcePermission('manage_users'), async (req, res) => {
+  app.post('/api/users', enforcePermission('manage_users'), userWriteLimiter, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const { name, email, role, employee_id, password, active } = req.body || {};
-    if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
-      return res.status(400).json({ success: false, error: 'Nom et adresse email valide sont obligatoires.' });
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.trim().length > 120 ||
+      typeof email !== 'string' ||
+      email.trim().length > PAYLOAD_LIMIT_CONFIG.maxEmailLength ||
+      !EMAIL_REGEX.test(email.trim())
+    ) {
+      return res.status(400).json({ success: false, error: 'Nom (max 120 car.) et adresse email valide sont obligatoires.' });
     }
-    if (typeof role !== 'string' || !role.trim()) {
+    if (employee_id !== undefined && (typeof employee_id !== 'string' || employee_id.trim().length > 80)) {
+      return res.status(400).json({ success: false, error: 'Identifiant employé invalide (max 80 car.).' });
+    }
+    if (typeof role !== 'string' || !role.trim() || role.trim().length > 60) {
       return res.status(400).json({ success: false, error: 'Le rôle assigné est obligatoire.' });
     }
 
@@ -1779,10 +2165,14 @@ export async function createExpressApp() {
     }
 
     if (password !== undefined && password !== '') {
-      if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+      if (
+        typeof password !== 'string' ||
+        password.length < MIN_PASSWORD_LENGTH ||
+        password.length > PAYLOAD_LIMIT_CONFIG.maxPasswordLength
+      ) {
         return res.status(400).json({
           success: false,
-          error: `Le mot de passe doit contenir au moins ${MIN_PASSWORD_LENGTH} caractères.`,
+          error: `Le mot de passe doit contenir entre ${MIN_PASSWORD_LENGTH} et ${PAYLOAD_LIMIT_CONFIG.maxPasswordLength} caractères.`,
         });
       }
     }
@@ -1818,7 +2208,7 @@ export async function createExpressApp() {
     res.status(201).json({ success: true, data: sanitizeUser(newUser) });
   });
 
-  app.put('/api/users/:id', enforcePermission('manage_users'), async (req, res) => {
+  app.put('/api/users/:id', enforcePermission('manage_users'), userWriteLimiter, async (req, res) => {
     const userId = req.params.id;
     const auth = (req as AuthenticatedRequest).auth!;
     const userIndex = db.users.findIndex((u) => u.id === userId);
@@ -1846,7 +2236,7 @@ export async function createExpressApp() {
 
     if (typeof body.email === 'string') {
       const normalizedEmail = body.email.trim().toLowerCase();
-      if (!EMAIL_REGEX.test(normalizedEmail)) {
+      if (normalizedEmail.length > PAYLOAD_LIMIT_CONFIG.maxEmailLength || !EMAIL_REGEX.test(normalizedEmail)) {
         return res.status(400).json({ success: false, error: 'Adresse email invalide.' });
       }
       if (db.users.some((u) => u.id !== userId && u.email.toLowerCase() === normalizedEmail)) {
@@ -1930,16 +2320,16 @@ export async function createExpressApp() {
       updated.must_change_password = body.must_change_password;
     }
     if (typeof body.password === 'string' && body.password.length > 0) {
-      if (body.password.length < MIN_PASSWORD_LENGTH) {
+      if (body.password.length < MIN_PASSWORD_LENGTH || body.password.length > PAYLOAD_LIMIT_CONFIG.maxPasswordLength) {
         return res.status(400).json({
           success: false,
-          error: `Le mot de passe doit contenir au moins ${MIN_PASSWORD_LENGTH} caractères.`,
+          error: `Le mot de passe doit contenir entre ${MIN_PASSWORD_LENGTH} et ${PAYLOAD_LIMIT_CONFIG.maxPasswordLength} caractères.`,
         });
       }
       updated.passwordHash = hashPassword(body.password);
-      updated.failed_attempts = 0;
-      updated.locked_until = null;
       if (userId !== auth.user.id) {
+        updated.failed_attempts = 0;
+        updated.locked_until = null;
         shouldRevokeSessions = true;
       }
     }
@@ -1955,7 +2345,7 @@ export async function createExpressApp() {
     res.json({ success: true, data: sanitizeUser(updated) });
   });
 
-  app.post('/api/users/:id/reset-password', enforcePermission('manage_users'), async (req, res) => {
+  app.post('/api/users/:id/reset-password', enforcePermission('manage_users'), passwordResetLimiter, async (req, res) => {
     const userId = req.params.id;
     const auth = (req as AuthenticatedRequest).auth!;
     const targetIdx = db.users.findIndex((u) => u.id === userId);
@@ -1971,10 +2361,14 @@ export async function createExpressApp() {
     }
 
     const { password } = req.body || {};
-    if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
+    if (
+      typeof password !== 'string' ||
+      password.length < MIN_PASSWORD_LENGTH ||
+      password.length > PAYLOAD_LIMIT_CONFIG.maxPasswordLength
+    ) {
       return res.status(400).json({
         success: false,
-        error: `Le nouveau mot de passe doit contenir au moins ${MIN_PASSWORD_LENGTH} caractères.`,
+        error: `Le nouveau mot de passe doit contenir entre ${MIN_PASSWORD_LENGTH} et ${PAYLOAD_LIMIT_CONFIG.maxPasswordLength} caractères.`,
       });
     }
 
@@ -2030,8 +2424,21 @@ export async function createExpressApp() {
   app.post('/api/roles', enforcePermission('manage_roles'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const { name, key, description, permissions, badgeColor } = req.body || {};
-    if (typeof name !== 'string' || !name.trim() || typeof key !== 'string' || !key.trim()) {
+    if (
+      typeof name !== 'string' ||
+      !name.trim() ||
+      name.trim().length > 100 ||
+      typeof key !== 'string' ||
+      !key.trim() ||
+      key.trim().length > 60
+    ) {
       return res.status(400).json({ success: false, error: 'Nom et identifiant de rôle (clé) sont obligatoires.' });
+    }
+    if (description !== undefined && (typeof description !== 'string' || description.length > 500)) {
+      return res.status(400).json({ success: false, error: 'Description de rôle trop longue (max 500 car.).' });
+    }
+    if (badgeColor !== undefined && !isValidBadgeColor(badgeColor)) {
+      return res.status(400).json({ success: false, error: 'Couleur de badge invalide.' });
     }
 
     const normKey = normalizeRoleKey(key);
@@ -2116,12 +2523,21 @@ export async function createExpressApp() {
     }
 
     if (typeof name === 'string' && name.trim()) {
+      if (name.trim().length > 100) {
+        return res.status(400).json({ success: false, error: 'Nom de rôle trop long (max 100 car.).' });
+      }
       updatedRole.name = name.trim();
     }
     if (typeof description === 'string') {
+      if (description.length > 500) {
+        return res.status(400).json({ success: false, error: 'Description de rôle trop longue (max 500 car.).' });
+      }
       updatedRole.description = description.trim();
     }
     if (typeof badgeColor === 'string' && badgeColor.trim()) {
+      if (!isValidBadgeColor(badgeColor)) {
+        return res.status(400).json({ success: false, error: 'Couleur de badge invalide.' });
+      }
       updatedRole.badgeColor = badgeColor.trim();
     }
 
@@ -2190,10 +2606,13 @@ export async function createExpressApp() {
   });
 
   // --- WORKFLOW ACTIONS (Persisted) ---
-  app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), async (req, res) => {
+  app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), workflowActionLimiter, async (req, res) => {
     const { contractId, motif } = req.body || {};
-    if (typeof contractId !== 'string' || !contractId.trim()) {
-      return res.status(400).json({ success: false, error: 'Identifiant du contrat manquant.' });
+    if (typeof contractId !== 'string' || !contractId.trim() || contractId.trim().length > 80) {
+      return res.status(400).json({ success: false, error: 'Identifiant du contrat invalide.' });
+    }
+    if (motif !== undefined && (typeof motif !== 'string' || motif.length > 500)) {
+      return res.status(400).json({ success: false, error: 'Motif invalide (max 500 car.).' });
     }
     const cleanId = contractId.trim();
     const targetIdx = db.contracts.findIndex((c) => c.id === cleanId || c.numero_contrat === cleanId);
@@ -2213,10 +2632,16 @@ export async function createExpressApp() {
     });
   });
 
-  app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), async (req, res) => {
+  app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), workflowActionLimiter, async (req, res) => {
     const { invoiceId, extraId, motif } = req.body || {};
-    if (typeof invoiceId !== 'string' || !invoiceId.trim()) {
-      return res.status(400).json({ success: false, error: 'Identifiant de facture manquant.' });
+    if (typeof invoiceId !== 'string' || !invoiceId.trim() || invoiceId.trim().length > 80) {
+      return res.status(400).json({ success: false, error: 'Identifiant de facture invalide.' });
+    }
+    if (extraId !== undefined && (typeof extraId !== 'string' || extraId.length > 80)) {
+      return res.status(400).json({ success: false, error: 'Identifiant d’extra invalide.' });
+    }
+    if (motif !== undefined && (typeof motif !== 'string' || motif.length > 500)) {
+      return res.status(400).json({ success: false, error: 'Motif invalide (max 500 car.).' });
     }
     const cleanInvId = invoiceId.trim();
     const targetIdx = db.invoices.findIndex((i) => i.id === cleanInvId || i.numero === cleanInvId);
@@ -2242,6 +2667,24 @@ export async function createExpressApp() {
     });
   });
 
+  // Return JSON 404 for unknown API routes instead of falling through to SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json({
+      success: false,
+      error: 'Route API introuvable.',
+    });
+  });
+
+  // Final sanitized error handler (never leaks stack traces or internals)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    console.error(`[DEVNAPP Server] Unhandled error (${req.method}): ${sanitizeServerErrorName(err)}`);
+    if (res.headersSent) return;
+    return res.status(500).json({
+      success: false,
+      error: 'Erreur interne du serveur.',
+    });
+  });
+
   return app;
 }
 
@@ -2257,14 +2700,21 @@ async function startServer() {
       '[DEVNAPP ERP Server] SESSION_SECRET not set; using an ephemeral CSPRNG secret for this instance (sessions reset on container restart).'
     );
   }
+  if (process.env.NODE_ENV === 'production' && !(process.env.ALLOWED_ORIGINS || '').trim()) {
+    console.warn(
+      '[DEVNAPP ERP Server] ALLOWED_ORIGINS not set; localhost default origins are disabled in production.'
+    );
+  }
   const app = await createExpressApp();
   const PORT = Number(process.env.PORT) || 3000;
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use('/Syst-me-de-Gestion-Interne-ERP', express.static(distDir));
-    app.use(express.static(distDir));
+    const staticOpts = { dotfiles: 'ignore' as const, index: false };
+    app.use('/Syst-me-de-Gestion-Interne-ERP', express.static(distDir, staticOpts));
+    app.use(express.static(distDir, staticOpts));
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
   } else {
@@ -2293,10 +2743,13 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     const backendMode = usePostgres ? 'postgresql-cloudsql' : `file-json:${currentStorePath}`;
     console.log(`[DEVNAPP ERP Server] listening on http://0.0.0.0:${PORT} (storage: ${backendMode})`);
   });
+  httpServer.requestTimeout = PAYLOAD_LIMIT_CONFIG.serverRequestTimeoutMs;
+  httpServer.headersTimeout = PAYLOAD_LIMIT_CONFIG.serverHeadersTimeoutMs;
+  httpServer.keepAliveTimeout = PAYLOAD_LIMIT_CONFIG.serverKeepAliveTimeoutMs;
 }
 
 // Only start when executed directly

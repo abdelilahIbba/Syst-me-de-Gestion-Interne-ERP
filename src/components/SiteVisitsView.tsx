@@ -8,6 +8,7 @@ import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { SiteVisit, VisitResult } from '../types';
 import { formatDH } from '../utils/calculations';
+import { toSafeImageSrc } from '../utils/safeUrl';
 import {
   CheckCircle2,
   Printer,
@@ -248,10 +249,10 @@ export const SiteVisitsView: React.FC = () => {
 
                 <div className="p-3 bg-[#E6EEF8] border border-[#D5E2F1] rounded-xl text-[11px]">
                   <span className="font-bold text-[#0D1B38] block mb-1">{t('visits.clientApproval')}</span>
-                  {selectedVisitForBon.signature_client_url ? (
+                  {toSafeImageSrc(selectedVisitForBon.signature_client_url) ? (
                     <div className="mt-2 bg-[#F5F8FD] p-2 rounded-lg border border-[#C9D9EC] flex items-center justify-center">
                       <img
-                        src={selectedVisitForBon.signature_client_url}
+                        src={toSafeImageSrc(selectedVisitForBon.signature_client_url)}
                         alt={t('visits.signature')}
                         className="h-14 object-contain"
                       />

@@ -959,3 +959,280 @@ test('Unauthenticated GET /api/settings/public returns 401', async () => {
   const res = await fetch(`${baseUrl}/api/settings/public`);
   assert.equal(res.status, 401);
 });
+
+test('Unlinked employee cannot POST/PUT unlinked or foreign dailyReports or siteVisits', async () => {
+  const unlinkedPass = 'Unlinked!2026';
+  const createRes = await fetch(`${baseUrl}/api/users`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({
+      name: 'Employe Sans ID',
+      email: 'unlinked.sec@devnapp.ma',
+      role: 'employe',
+      employee_id: '',
+      password: unlinkedPass,
+    }),
+  });
+  assert.equal(createRes.status, 201);
+
+  const loginRes = await (
+    await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'unlinked.sec@devnapp.ma', password: unlinkedPass }),
+    })
+  ).json();
+  const unlinkedToken = loginRes.token;
+
+  // Seed an unlinked report and visit via super_admin bulk sync (POST rightly requires non-empty employee_id)
+  const seedBlank = await fetch(`${baseUrl}/api/erp/sync`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({
+      dailyReports: [{ id: 'REP-BLANK-OWNER', employee_id: '', date: '2026-12-20', heures_total: 4 }],
+      siteVisits: [{ id: 'VIS-BLANK-OWNER', employee_id: '', client_id: 'CLI-001', date: '2026-12-20', motif: 'Blank owner' }],
+    }),
+  });
+  assert.equal(seedBlank.status, 200);
+
+  // Dedicated REST routes reject unlinked employee on blank, whitespace, or foreign owner
+  const postRepEmpty = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ employee_id: '', date: '2026-12-20', heures_total: 8 }),
+  });
+  assert.equal(postRepEmpty.status, 400);
+
+  const postRepWhitespace = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ employee_id: '   ', date: '2026-12-20', heures_total: 8 }),
+  });
+  assert.equal(postRepWhitespace.status, 403);
+
+  const postRepForeign = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ employee_id: 'EMP-001', date: '2026-12-20', heures_total: 8 }),
+  });
+  assert.equal(postRepForeign.status, 403);
+
+  const putRep = await fetch(`${baseUrl}/api/daily-reports/REP-BLANK-OWNER`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ heures_total: 9 }),
+  });
+  assert.equal(putRep.status, 403);
+
+  const postVisWhitespace = await fetch(`${baseUrl}/api/site-visits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ employee_id: '   ', client_id: 'CLI-001', date: '2026-12-20', motif: 'Bypass' }),
+  });
+  assert.equal(postVisWhitespace.status, 403);
+
+  const postVisForeign = await fetch(`${baseUrl}/api/site-visits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ employee_id: 'EMP-001', client_id: 'CLI-001', date: '2026-12-20', motif: 'Bypass' }),
+  });
+  assert.equal(postVisForeign.status, 403);
+
+  const putVis = await fetch(`${baseUrl}/api/site-visits/VIS-BLANK-OWNER`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({ motif: 'Bypassed' }),
+  });
+  assert.equal(putVis.status, 403);
+
+  // Bulk sync also rejects unlinked employee rows
+  const syncRep = await fetch(`${baseUrl}/api/erp/sync`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({
+      dailyReports: [{ id: 'REP-BLANK-OWNER', employee_id: '', date: '2026-12-20', heures_total: 1 }],
+    }),
+  });
+  assert.equal(syncRep.status, 403);
+
+  const syncVis = await fetch(`${baseUrl}/api/erp/sync`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${unlinkedToken}` },
+    body: JSON.stringify({
+      siteVisits: [{ id: 'VIS-BLANK-OWNER', employee_id: '', client_id: 'CLI-001', date: '2026-12-20' }],
+    }),
+  });
+  assert.equal(syncVis.status, 403);
+});
+
+test('Employees cannot self-approve daily reports while managers can validate them', async () => {
+  // POST self-approval rejected
+  for (const payload of [
+    { employee_id: 'EMP-002', date: '2026-12-21', heures_total: 8, statut: 'validé' },
+    { employee_id: 'EMP-002', date: '2026-12-21', heures_total: 8, valide_par: 'EMP-002' },
+    { employee_id: 'EMP-002', date: '2026-12-21', heures_total: 8, commentaire_manager: 'OK' },
+  ]) {
+    const res = await fetch(`${baseUrl}/api/daily-reports`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(res.status, 403, `POST /api/daily-reports must reject ${JSON.stringify(payload)}`);
+  }
+
+  // Legitimate draft creation works
+  const created = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${empToken}` },
+    body: JSON.stringify({ employee_id: 'EMP-002', date: '2026-12-21', heures_total: 8, statut: 'soumis' }),
+  });
+  assert.equal(created.status, 201);
+  const reportId = (await created.json()).data.id;
+
+  // PUT self-approval rejected
+  for (const patch of [
+    { statut: 'validé' },
+    { valide_par: 'EMP-002' },
+    { commentaire_manager: 'Self approved' },
+  ]) {
+    const res = await fetch(`${baseUrl}/api/daily-reports/${reportId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify(patch),
+    });
+    assert.equal(res.status, 403, `PUT /api/daily-reports/:id must reject ${JSON.stringify(patch)}`);
+  }
+
+  // PUT /api/erp/sync self-approval rejected
+  for (const patch of [
+    { statut: 'validé' },
+    { valide_par: 'EMP-002' },
+    { commentaire_manager: 'Self approved via sync' },
+  ]) {
+    const res = await fetch(`${baseUrl}/api/erp/sync`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({
+        dailyReports: [{ id: reportId, employee_id: 'EMP-002', date: '2026-12-21', heures_total: 8, ...patch }],
+      }),
+    });
+    assert.equal(res.status, 403, `PUT /api/erp/sync must reject ${JSON.stringify(patch)}`);
+  }
+
+  // Manager (chef_equipe) can still validate employee report via dedicated route
+  const mgrLogin = await (
+    await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'chef.sec@devnapp.ma', password: 'MgrSec!2026' }),
+    })
+  ).json();
+  const validateRes = await fetch(`${baseUrl}/api/daily-reports/${reportId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${mgrLogin.token}` },
+    body: JSON.stringify({ statut: 'validé', commentaire_manager: 'Validé par chef' }),
+  });
+  assert.equal(validateRes.status, 200);
+  const validated = await validateRes.json();
+  assert.equal(validated.data.statut, 'validé');
+  assert.equal(validated.data.commentaire_manager, 'Validé par chef');
+});
+
+test('POST endpoints reject duplicate client-supplied IDs with 409 Conflict', async () => {
+  const clientRes = await fetch(`${baseUrl}/api/clients`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'CLI-DUP-1', raison_sociale: 'Original Client SARL' }),
+  });
+  assert.equal(clientRes.status, 201);
+
+  const dupClient = await fetch(`${baseUrl}/api/clients`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'CLI-DUP-1', raison_sociale: 'Overwritten Client SARL' }),
+  });
+  assert.equal(dupClient.status, 409);
+
+  const clientsAfter = await (
+    await fetch(`${baseUrl}/api/clients`, { headers: { Authorization: `Bearer ${superAdminToken}` } })
+  ).json();
+  const origClient = clientsAfter.data.find((c: { id: string }) => c.id === 'CLI-DUP-1');
+  assert.equal(origClient.raison_sociale, 'Original Client SARL');
+
+  const repRes = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'REP-DUP-1', employee_id: 'EMP-001', date: '2026-12-22', heures_total: 8 }),
+  });
+  assert.equal(repRes.status, 201);
+
+  const dupRep = await fetch(`${baseUrl}/api/daily-reports`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'REP-DUP-1', employee_id: 'EMP-002', date: '2026-12-22', heures_total: 1 }),
+  });
+  assert.equal(dupRep.status, 409);
+
+  const visRes = await fetch(`${baseUrl}/api/site-visits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'VIS-DUP-1', employee_id: 'EMP-001', client_id: 'CLI-001', date: '2026-12-22', motif: 'Original' }),
+  });
+  assert.equal(visRes.status, 201);
+
+  const dupVis = await fetch(`${baseUrl}/api/site-visits`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ id: 'VIS-DUP-1', employee_id: 'EMP-002', client_id: 'CLI-001', date: '2026-12-22', motif: 'Squat' }),
+  });
+  assert.equal(dupVis.status, 409);
+});
+
+test('Self password change via PUT /api/users/:id does not clear failed_attempts', async () => {
+  const initialPass = 'LockTest!2026';
+  const nextPass = 'LockTest!2027';
+  const createRes = await (
+    await fetch(`${baseUrl}/api/users`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+      body: JSON.stringify({
+        name: 'Lock Check User',
+        email: 'lockcheck.sec@devnapp.ma',
+        role: 'admin',
+        password: initialPass,
+      }),
+    })
+  ).json();
+  const lockUserId = createRes.data.id;
+
+  const loginRes = await (
+    await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'lockcheck.sec@devnapp.ma', password: initialPass }),
+    })
+  ).json();
+  const lockUserToken = loginRes.token;
+
+  // Super admin sets failed_attempts = 2 on the user
+  const setAttempts = await fetch(`${baseUrl}/api/users/${lockUserId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${superAdminToken}` },
+    body: JSON.stringify({ failed_attempts: 2 }),
+  });
+  assert.equal(setAttempts.status, 200);
+
+  // User updates their own password
+  const selfPass = await fetch(`${baseUrl}/api/users/${lockUserId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${lockUserToken}` },
+    body: JSON.stringify({ password: nextPass }),
+  });
+  assert.equal(selfPass.status, 200);
+
+  const afterUsers = await (
+    await fetch(`${baseUrl}/api/users`, { headers: { Authorization: `Bearer ${superAdminToken}` } })
+  ).json();
+  const updatedUser = afterUsers.data.find((u: { id: string; failed_attempts?: number }) => u.id === lockUserId);
+  assert.equal(updatedUser.failed_attempts, 2, 'Self password change must not reset failed_attempts');
+});

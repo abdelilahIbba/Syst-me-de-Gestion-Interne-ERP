@@ -13,6 +13,58 @@ import { ErpBusinessState, StoredUser, validateExternalWebhookUrl } from './stor
 export const MAX_LOGIN_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
+/**
+ * Centralized endpoint-specific rate limits.
+ * Adjust these values here without touching route logic.
+ * Note: Back with Redis / API gateway limits when scaling horizontally.
+ */
+export const RATE_LIMIT_CONFIG = {
+  health: { windowMs: 60 * 1000, max: 120 }, // per IP
+  apiGeneral: { windowMs: 60 * 1000, max: 300 }, // per IP
+  bootstrapStatus: { windowMs: 60 * 1000, max: 60 }, // per IP
+  setup: { windowMs: 15 * 60 * 1000, max: 5 }, // per IP
+  loginIp: { windowMs: 15 * 60 * 1000, max: 30 }, // per IP
+  loginEmail: { windowMs: 15 * 60 * 1000, max: 10 }, // per IP + email
+  firebaseLogin: { windowMs: 15 * 60 * 1000, max: 20 }, // per IP
+  erpBootstrapUser: { windowMs: 60 * 1000, max: 30 }, // per authenticated user
+  erpBootstrapIp: { windowMs: 60 * 1000, max: 60 }, // per IP
+  erpSyncUser: { windowMs: 60 * 1000, max: 30 }, // per authenticated user
+  erpSyncIp: { windowMs: 60 * 1000, max: 60 }, // per IP
+  sheetsSyncUser: { windowMs: 15 * 60 * 1000, max: 10 }, // per authenticated user
+  sheetsSyncIp: { windowMs: 15 * 60 * 1000, max: 20 }, // per IP
+  auditLogAppendUser: { windowMs: 60 * 1000, max: 60 }, // per authenticated user
+  siteVisitWriteUser: { windowMs: 60 * 1000, max: 20 }, // per authenticated user (2 MB receipt uploads)
+  dailyReportWriteUser: { windowMs: 60 * 1000, max: 30 }, // per authenticated user
+  settingsWriteUser: { windowMs: 60 * 1000, max: 10 }, // per authenticated user (DNS check + persist)
+  passwordResetUser: { windowMs: 15 * 60 * 1000, max: 15 }, // per authenticated actor
+  userWriteUser: { windowMs: 15 * 60 * 1000, max: 30 }, // per authenticated actor
+  roleWriteUser: { windowMs: 15 * 60 * 1000, max: 30 }, // per authenticated actor
+  workflowActionUser: { windowMs: 60 * 1000, max: 20 }, // per authenticated user
+} as const;
+
+/**
+ * Centralized payload, batch, storage, and execution timeout limits.
+ */
+export const PAYLOAD_LIMIT_CONFIG = {
+  defaultJson: '256kb',
+  siteVisitJson: '2mb',
+  syncJson: '10mb',
+  maxPasswordLength: 128,
+  maxEmailLength: 254,
+  maxIdTokenLength: 8192,
+  maxSyncRowsPerCollection: 2500, // above clientImport MAX_IMPORT_ROWS (2000)
+  maxSyncTotalRows: 10000,
+  maxReceiptDataUrlLength: 1_500_000, // ~1.1 MB decoded compressed JPEG
+  maxAuditLogsStored: 5000,
+  maxPageLimit: 1000,
+  defaultPageLimit: 200,
+  externalFetchTimeoutMs: 10_000,
+  firebaseVerifyTimeoutMs: 10_000,
+  serverRequestTimeoutMs: 30_000,
+  serverHeadersTimeoutMs: 35_000,
+  serverKeepAliveTimeoutMs: 65_000,
+} as const;
+
 export const ALLOWED_SHEETS_WEBHOOK_HOSTS = new Set([
   'script.google.com',
   'script.googleusercontent.com',
@@ -23,6 +75,7 @@ export interface RateLimitOptions {
   max: number;
   keyGenerator?: (req: Request) => string;
   message?: string;
+  maxBuckets?: number;
 }
 
 interface BucketEntry {
@@ -31,7 +84,7 @@ interface BucketEntry {
 }
 
 /**
- * Creates a lightweight in-memory fixed-window rate limiter middleware.
+ * Creates a lightweight in-memory fixed-window rate limiter middleware with bounded memory.
  * Note: For multi-instance deployments, back with Redis or an API gateway limiter.
  */
 export function createRateLimiter(options: RateLimitOptions) {
@@ -40,22 +93,29 @@ export function createRateLimiter(options: RateLimitOptions) {
     max,
     keyGenerator = (req) => req.ip || 'unknown',
     message = 'Trop de requêtes. Veuillez patienter avant de réessayer.',
+    maxBuckets = 5000,
   } = options;
   const buckets = new Map<string, BucketEntry>();
 
   const prune = (now: number) => {
-    if (buckets.size < 5000) return;
+    if (buckets.size < maxBuckets) return;
     for (const [k, entry] of buckets.entries()) {
       if (now >= entry.resetAt) buckets.delete(k);
+    }
+    // Bound memory even under distributed IP spray with active windows
+    while (buckets.size >= maxBuckets) {
+      const oldestKey = buckets.keys().next().value;
+      if (oldestKey === undefined) break;
+      buckets.delete(oldestKey);
     }
   };
 
   return (req: Request, res: Response, next: NextFunction) => {
     const now = Date.now();
-    prune(now);
     const key = keyGenerator(req);
     let entry = buckets.get(key);
     if (!entry || now >= entry.resetAt) {
+      prune(now);
       entry = { count: 0, resetAt: now + windowMs };
       buckets.set(key, entry);
     }
@@ -64,6 +124,7 @@ export function createRateLimiter(options: RateLimitOptions) {
     const remaining = Math.max(0, max - entry.count);
     res.setHeader('X-RateLimit-Limit', String(max));
     res.setHeader('X-RateLimit-Remaining', String(remaining));
+    res.setHeader('X-RateLimit-Reset', String(Math.ceil(entry.resetAt / 1000)));
 
     if (entry.count > max) {
       const retryAfterSec = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
@@ -71,6 +132,122 @@ export function createRateLimiter(options: RateLimitOptions) {
       return res.status(429).json({ success: false, error: message });
     }
     next();
+  };
+}
+
+/**
+ * Runs a promise with a strict upper timeout bound, clearing the timer on completion.
+ */
+export async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage = 'Délai d’exécution dépassé.'
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(timeoutMessage) as Error & { code?: string };
+          err.code = 'timeout';
+          reject(err);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Validates that a receipt image field (justificatif_url) stays within safe size limits.
+ */
+export function isReceiptUrlWithinLimit(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  if (typeof value !== 'string') return false;
+  return value.length <= PAYLOAD_LIMIT_CONFIG.maxReceiptDataUrlLength;
+}
+
+/**
+ * Validates per-collection and total row counts plus receipt payload sizes for PUT /api/erp/sync.
+ */
+export function validateSyncPayloadLimits(payload: Record<string, unknown>): {
+  valid: boolean;
+  error?: string;
+} {
+  let totalRows = 0;
+  for (const [key, value] of Object.entries(payload)) {
+    if (!Array.isArray(value)) continue;
+    if (value.length > PAYLOAD_LIMIT_CONFIG.maxSyncRowsPerCollection) {
+      return {
+        valid: false,
+        error: `Trop d’enregistrements dans "${key}" (maximum ${PAYLOAD_LIMIT_CONFIG.maxSyncRowsPerCollection} par requête).`,
+      };
+    }
+    totalRows += value.length;
+    if (totalRows > PAYLOAD_LIMIT_CONFIG.maxSyncTotalRows) {
+      return {
+        valid: false,
+        error: `Taille totale du lot de synchronisation dépassée (maximum ${PAYLOAD_LIMIT_CONFIG.maxSyncTotalRows} lignes par requête).`,
+      };
+    }
+    if (key === 'siteVisits') {
+      for (const row of value) {
+        if (row && typeof row === 'object' && !Array.isArray(row)) {
+          const receipt = (row as Record<string, unknown>).justificatif_url;
+          if (!isReceiptUrlWithinLimit(receipt)) {
+            return {
+              valid: false,
+              error: 'Justificatif trop volumineux dans les visites terrain.',
+            };
+          }
+        }
+      }
+    }
+  }
+  return { valid: true };
+}
+
+/**
+ * Applies optional bounded pagination (?limit=&offset=) without altering default full-array responses.
+ */
+export function applyOptionalPagination<T>(
+  items: T[],
+  query: Record<string, unknown>
+): { valid: true; data: T[]; paginated: boolean; total: number; limit?: number; offset?: number } | { valid: false; error: string } {
+  const hasLimit = query.limit !== undefined && String(query.limit).trim() !== '';
+  const hasOffset = query.offset !== undefined && String(query.offset).trim() !== '';
+  if (!hasLimit && !hasOffset) {
+    return { valid: true, data: items, paginated: false, total: items.length };
+  }
+
+  let limit: number = PAYLOAD_LIMIT_CONFIG.defaultPageLimit;
+  if (hasLimit) {
+    const parsedLimit = Number(query.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      return { valid: false, error: 'Le paramètre limit doit être un entier positif.' };
+    }
+    limit = Math.min(parsedLimit, PAYLOAD_LIMIT_CONFIG.maxPageLimit);
+  }
+
+  let offset = 0;
+  if (hasOffset) {
+    const parsedOffset = Number(query.offset);
+    if (!Number.isInteger(parsedOffset) || parsedOffset < 0) {
+      return { valid: false, error: 'Le paramètre offset doit être un entier positif ou nul.' };
+    }
+    offset = parsedOffset;
+  }
+
+  return {
+    valid: true,
+    data: items.slice(offset, offset + limit),
+    paginated: true,
+    total: items.length,
+    limit,
+    offset,
   };
 }
 
@@ -265,7 +442,11 @@ export function mergeCollectionRowsById<T extends { id?: string }>(
 
   for (const raw of incoming) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const rec = raw as Record<string, unknown>;
+    const rec: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      rec[k] = v;
+    }
     const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id) continue;
     const current = byId.get(id);

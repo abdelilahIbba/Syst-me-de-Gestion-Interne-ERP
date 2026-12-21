@@ -125,10 +125,11 @@ export function parseClientImportRows(
   const invalid: ClientImportRow[] = [];
 
   rawRows.forEach((rawRow, idx) => {
-    const normalizedRow: Record<string, string> = {};
+    const normalizedRow: Record<string, string> = Object.create(null);
     for (const [key, value] of Object.entries(rawRow)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
       const nKey = normalizeHeaderKey(key);
-      if (nKey) {
+      if (nKey && nKey !== 'proto' && nKey !== 'constructor' && nKey !== 'prototype') {
         normalizedRow[nKey] = value === null || value === undefined ? '' : String(value).trim();
       }
     }
@@ -227,7 +228,12 @@ export async function parseClientImportFile(
 
   try {
     const buffer = await file.arrayBuffer();
-    const workbook = XLSX.read(buffer, { type: 'array' });
+    const workbook = XLSX.read(buffer, {
+      type: 'array',
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+    });
     const firstSheetName = workbook.SheetNames[0];
     if (!firstSheetName) {
       return { error: 'empty_file' };

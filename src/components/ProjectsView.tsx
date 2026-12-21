@@ -8,6 +8,7 @@ import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Project, ProjectType, ProjectStatus } from '../types';
 import { formatDH, round2 } from '../utils/calculations';
+import { toSafeExternalHref } from '../utils/safeUrl';
 import { ProjectsComparisonChart } from './ProjectsComparisonChart';
 import {
   FolderGit2,
@@ -247,11 +248,11 @@ export const ProjectsView: React.FC = () => {
               {/* Bottom links and details */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#546A8E] pt-2 border-t border-[#DCE6F3]">
                 <span>{t('projects.projectManager')} <strong className="text-[#1C2E4F]">{chef?.prenom} {chef?.nom}</strong></span>
-                {p.url_production && (
+                {toSafeExternalHref(p.url_production) && (
                   <a
-                    href={p.url_production}
+                    href={toSafeExternalHref(p.url_production)}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="flex items-center gap-1 text-[#0284C7] hover:underline font-medium"
                   >
                     <span>{t('projects.prodLink')}</span>

@@ -13,6 +13,7 @@ import {
   getAvailableReportMonths,
 } from '../utils/reportData';
 import { exportEmployeePayslipPDF } from '../utils/pdfExport';
+import { toSafeImageSrc } from '../utils/safeUrl';
 import {
   Calendar,
   Printer,
@@ -887,7 +888,7 @@ export const PayrollView: React.FC = () => {
                 <div className="flex flex-col sm:flex-row justify-between items-start gap-3 border-b border-[#CFDDED] pb-3">
                   <div className="flex items-start gap-3">
                     <img
-                      src={settings.logo_url || '/assets/aistudio/devnappLogo_10b7b539.jpg'}
+                      src={toSafeImageSrc(settings.logo_url) || '/assets/aistudio/devnappLogo_10b7b539.jpg'}
                       alt={settings.company_name}
                       className="w-12 h-12 rounded-xl object-contain bg-[#0B1733] p-1 border border-[#1E3669] shadow-xs shrink-0"
                     />
