@@ -8,3 +8,8 @@ coverage/
 !.env.example
 data/erp-store.json
 data/*.tmp
+*.pem
+*.key
+*service-account*.json
+serviceAccountKey*.json
+credentials*.json

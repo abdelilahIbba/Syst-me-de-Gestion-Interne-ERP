@@ -191,26 +191,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
   const [bootstrapAdminEmail, setBootstrapAdminEmail] = useState('superadmin@devnapp.ma');
   const [settings, setSettings] = useState<AppSettings>(initialSettings);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(initialAuditLogs);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
 
-  const [employees, setEmployees] = useState<Employee[]>(initialEmployees);
-  const [employeeHistory, setEmployeeHistory] = useState<EmployeeHistory[]>(initialEmployeeHistory);
-  const [payrolls, setPayrolls] = useState<Payroll[]>(initialPayrolls);
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employeeHistory, setEmployeeHistory] = useState<EmployeeHistory[]>([]);
+  const [payrolls, setPayrolls] = useState<Payroll[]>([]);
 
-  const [clients, setClients] = useState<Client[]>(initialClients);
-  const [projects, setProjects] = useState<Project[]>(initialProjects);
-  const [contracts, setContracts] = useState<Contract[]>(initialContracts);
+  const [clients, setClients] = useState<Client[]>([]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [contracts, setContracts] = useState<Contract[]>([]);
 
-  const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices);
-  const [quotes, setQuotes] = useState<Quote[]>(initialQuotes);
-  const [payments, setPayments] = useState<Payment[]>(initialPayments);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [payments, setPayments] = useState<Payment[]>([]);
 
-  const [expenses, setExpenses] = useState<Expense[]>(initialExpenses);
-  const [expenseCategories, setExpenseCategories] = useState<ExpenseCategory[]>(initialExpenseCategories);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [expenseCategories, setExpenseCategories] = useState<ExpenseCategory[]>([]);
 
-  const [dailyReports, setDailyReports] = useState<DailyReport[]>(initialDailyReports);
-  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(initialAttendanceRecords);
-  const [siteVisits, setSiteVisits] = useState<SiteVisit[]>(initialSiteVisits);
+  const [dailyReports, setDailyReports] = useState<DailyReport[]>([]);
+  const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
+  const [siteVisits, setSiteVisits] = useState<SiteVisit[]>([]);
 
   const [sheetsSyncStatus, setSheetsSyncStatus] = useState<'synced' | 'syncing' | 'error'>('synced');
   const [sheetsSyncMode, setSheetsSyncMode] = useState<'idle' | 'webhook' | 'local_persisted' | 'error'>('idle');
@@ -301,21 +301,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const snap = bootstrapRes.data.data;
       skipNextSyncRef.current = true;
       if (snap.settings) setSettings(snap.settings);
-      if (Array.isArray(snap.auditLogs)) setAuditLogs(snap.auditLogs);
-      if (Array.isArray(snap.employees)) setEmployees(snap.employees);
-      if (Array.isArray(snap.employeeHistory)) setEmployeeHistory(snap.employeeHistory);
-      if (Array.isArray(snap.payrolls)) setPayrolls(snap.payrolls);
-      if (Array.isArray(snap.clients)) setClients(snap.clients);
-      if (Array.isArray(snap.projects)) setProjects(snap.projects);
-      if (Array.isArray(snap.contracts)) setContracts(snap.contracts);
-      if (Array.isArray(snap.invoices)) setInvoices(snap.invoices);
-      if (Array.isArray(snap.quotes)) setQuotes(snap.quotes);
-      if (Array.isArray(snap.payments)) setPayments(snap.payments);
-      if (Array.isArray(snap.expenses)) setExpenses(snap.expenses);
-      if (Array.isArray(snap.expenseCategories)) setExpenseCategories(snap.expenseCategories);
-      if (Array.isArray(snap.dailyReports)) setDailyReports(snap.dailyReports);
-      if (Array.isArray(snap.attendanceRecords)) setAttendanceRecords(snap.attendanceRecords);
-      if (Array.isArray(snap.siteVisits)) setSiteVisits(snap.siteVisits);
+      setAuditLogs(Array.isArray(snap.auditLogs) ? snap.auditLogs : []);
+      setEmployees(Array.isArray(snap.employees) ? snap.employees : []);
+      setEmployeeHistory(Array.isArray(snap.employeeHistory) ? snap.employeeHistory : []);
+      setPayrolls(Array.isArray(snap.payrolls) ? snap.payrolls : []);
+      setClients(Array.isArray(snap.clients) ? snap.clients : []);
+      setProjects(Array.isArray(snap.projects) ? snap.projects : []);
+      setContracts(Array.isArray(snap.contracts) ? snap.contracts : []);
+      setInvoices(Array.isArray(snap.invoices) ? snap.invoices : []);
+      setQuotes(Array.isArray(snap.quotes) ? snap.quotes : []);
+      setPayments(Array.isArray(snap.payments) ? snap.payments : []);
+      setExpenses(Array.isArray(snap.expenses) ? snap.expenses : []);
+      setExpenseCategories(Array.isArray(snap.expenseCategories) ? snap.expenseCategories : []);
+      setDailyReports(Array.isArray(snap.dailyReports) ? snap.dailyReports : []);
+      setAttendanceRecords(Array.isArray(snap.attendanceRecords) ? snap.attendanceRecords : []);
+      setSiteVisits(Array.isArray(snap.siteVisits) ? snap.siteVisits : []);
       if (snap.counters) setCounters(snap.counters);
       setIsHydrated(true);
     }
@@ -334,7 +334,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const can = (perm: PermissionKey) => hasPermission(currentUser.role, perm, roles);
 
       if (can('manage_settings')) payload.settings = settings;
-      if (can('view_dashboard')) payload.auditLogs = auditLogs;
       if (can('manage_employees')) {
         payload.employees = employees;
         payload.employeeHistory = employeeHistory;
@@ -1566,7 +1565,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncedAt?: string;
       }>('/api/integrations/sheets-sync', {
         method: 'POST',
-        body: JSON.stringify({ webhookUrl: settings.sheets_webhook_url || '' }),
+        body: JSON.stringify({}),
       });
 
       if (!res.ok || !res.data.success) {

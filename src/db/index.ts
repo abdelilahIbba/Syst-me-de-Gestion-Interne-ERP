@@ -20,6 +20,15 @@ export function isPostgresConfigured(): boolean {
   );
 }
 
+const TRANSIENT_IDLE_CODES = new Set(['ECONNRESET', 'EPIPE', 'ETIMEDOUT', '57P01', '57P02', '57P03']);
+
+function isTransientIdleDisconnect(err: Error & { code?: unknown }): boolean {
+  if (typeof err.code === 'string' && TRANSIENT_IDLE_CODES.has(err.code)) {
+    return true;
+  }
+  return err.message === 'Connection terminated unexpectedly';
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
@@ -28,11 +37,20 @@ export const createPool = () => {
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
       max: 10,
+      idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 15000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
     });
 
-    global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+    global._postgresPool.on('error', (err: Error & { code?: unknown }) => {
+      const code = typeof err.code === 'string' ? ` (${err.code})` : '';
+      if (isTransientIdleDisconnect(err)) {
+        // pg.Pool discards dead idle clients and reconnects automatically on the next query.
+        console.warn(`[DEVNAPP SQL Pool] Idle connection closed${code}; pool will reconnect on demand.`);
+        return;
+      }
+      console.error(`[DEVNAPP SQL Pool] Unexpected idle client error: ${err.name}${code}`);
     });
   }
   return global._postgresPool;

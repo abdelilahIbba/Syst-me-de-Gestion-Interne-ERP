@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+// Known npm advisories on xlsx@0.18.5 (no patched version published on npm):
+// GHSA-4r6h-8v6p-xvw6 (prototype pollution, <0.19.3) and GHSA-5pgg-2g8v-p4x9 (ReDoS, <0.20.2).
+// Mitigations: client-side parsing only, allowed extensions (.csv/.xlsx/.xls), 5 MB limit, 2,000-row limit.
 import * as XLSX from 'xlsx';
 import { Client, ClientStatus, ClientType } from '../types';
 import { sanitizeForSheet } from './calculations';

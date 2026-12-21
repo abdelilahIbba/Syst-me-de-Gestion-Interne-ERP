@@ -9,3 +9,8 @@ data
 .aistudio
 *.log
 .DS_Store
+*.pem
+*.key
+*service-account*.json
+serviceAccountKey*.json
+credentials*.json

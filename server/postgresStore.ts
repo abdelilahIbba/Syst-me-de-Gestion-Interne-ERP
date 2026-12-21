@@ -34,8 +34,11 @@ import {
 } from '../src/types/index.ts';
 
 function sanitizeDbError(context: string, error: unknown): Error {
-  console.error(`[DEVNAPP PG] ${context}:`, error);
-  return new Error('Database operation failed. Please try again later.', { cause: error });
+  const errName = error instanceof Error ? error.name : 'DatabaseError';
+  const rawCode = error instanceof Error ? (error as { code?: unknown }).code : undefined;
+  const errCode = typeof rawCode === 'string' && rawCode ? ` (${rawCode})` : '';
+  console.error(`[DEVNAPP PG] ${context}: ${errName}${errCode}`);
+  return new Error('Database operation failed. Please try again later.');
 }
 
 function toRoleRow(r: Role) {
@@ -460,15 +463,15 @@ export async function saveDatabaseToPostgres(state: PersistedDatabase): Promise<
   }
 }
 
-export async function linkOrCreateFirebaseUser(
+export async function linkExistingFirebaseUser(
   uid: string,
-  email: string,
-  displayName?: string
-): Promise<StoredUser & { firebase_uid?: string }> {
+  email: string
+): Promise<(StoredUser & { firebase_uid?: string }) | null> {
   const normalizedEmail = email.trim().toLowerCase();
   try {
     const byUid = await db.select().from(schema.users).where(eq(schema.users.firebaseUid, uid));
     if (byUid[0]) {
+      if (!byUid[0].active) return null;
       const updated = await db
         .update(schema.users)
         .set({ lastLogin: new Date().toISOString().replace('T', ' ').slice(0, 16), updatedAt: new Date() })
@@ -479,6 +482,7 @@ export async function linkOrCreateFirebaseUser(
 
     const byEmail = await db.select().from(schema.users).where(eq(schema.users.email, normalizedEmail));
     if (byEmail[0]) {
+      if (!byEmail[0].active) return null;
       const updated = await db
         .update(schema.users)
         .set({
@@ -491,32 +495,8 @@ export async function linkOrCreateFirebaseUser(
       return fromUserRow(updated[0]);
     }
 
-    const newId = `USR-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const inserted = await db
-      .insert(schema.users)
-      .values({
-        id: newId,
-        firebaseUid: uid,
-        email: normalizedEmail,
-        name: displayName || normalizedEmail.split('@')[0],
-        employeeId: '',
-        role: 'employe',
-        roleId: 'ROLE-008',
-        active: true,
-        failedAttempts: 0,
-        mustChangePassword: false,
-        lastLogin: new Date().toISOString().replace('T', ' ').slice(0, 16),
-        createdAt: new Date().toISOString().split('T')[0],
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: schema.users.firebaseUid,
-        set: { lastLogin: new Date().toISOString().replace('T', ' ').slice(0, 16), updatedAt: new Date() },
-      })
-      .returning();
-
-    return fromUserRow(inserted[0]);
+    return null;
   } catch (error) {
-    throw sanitizeDbError('linkOrCreateFirebaseUser', error);
+    throw sanitizeDbError('linkExistingFirebaseUser', error);
   }
 }

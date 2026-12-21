@@ -33,11 +33,28 @@ import {
 } from './server/store.ts';
 import { isPostgresConfigured } from './src/db/index.ts';
 import {
-  linkOrCreateFirebaseUser,
+  linkExistingFirebaseUser,
   loadDatabaseFromPostgres,
   saveDatabaseToPostgres,
 } from './server/postgresStore.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
+import {
+  MAX_LOGIN_ATTEMPTS,
+  LOCKOUT_DURATION_MS,
+  createRateLimiter,
+  evaluateAccountLock,
+  validateSheetsWebhookUrlStrict,
+  isSuperAdminRole,
+  isAdminLevelRole,
+  isCallerOwnRole,
+  canActorGrantPermissions,
+  passesOptionalGoogleDomainRestriction,
+  filterPublicSettings,
+  filterBootstrapForUser,
+  mergeCollectionRowsById,
+} from './server/security.ts';
+
+const GENERIC_LOGIN_ERROR = 'Identifiants invalides.';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -223,18 +240,68 @@ async function ensurePostgresLoaded(): Promise<void> {
   await pgInitPromise;
 }
 
-function persistDb() {
-  if (usePostgres) {
-    db.updatedAt = new Date().toISOString();
+const GENERIC_PERSIST_ERROR = 'Erreur interne lors de l’enregistrement des données.';
+
+type PersistOverride = (snapshot: PersistedDatabase) => Promise<void> | void;
+let persistOverride: PersistOverride | null = null;
+
+export function setPersistOverrideForTests(fn: PersistOverride | null): void {
+  persistOverride = fn;
+}
+
+function sanitizeServerErrorName(err: unknown): string {
+  if (err instanceof Error) {
+    const code = (err as { code?: unknown }).code;
+    return typeof code === 'string' && code ? `${err.name} (${code})` : err.name;
+  }
+  return 'PersistenceError';
+}
+
+async function persistDb(): Promise<void> {
+  const previousUpdatedAt = db.updatedAt;
+  db.updatedAt = new Date().toISOString();
+  if (persistOverride) {
     const snapshot = JSON.parse(JSON.stringify(db)) as PersistedDatabase;
-    pgWriteQueue = pgWriteQueue
-      .then(() => saveDatabaseToPostgres(snapshot))
-      .catch((err) => {
-        console.error('[DEVNAPP Server] Failed to persist state to PostgreSQL:', err);
-      });
+    try {
+      await persistOverride(snapshot);
+    } catch (err) {
+      db.updatedAt = previousUpdatedAt;
+      console.error(`[DEVNAPP Server] Persistence failed: ${sanitizeServerErrorName(err)}`);
+      throw new Error(GENERIC_PERSIST_ERROR);
+    }
     return;
   }
-  saveDatabaseToDisk(currentStorePath, db);
+  if (usePostgres) {
+    const snapshot = JSON.parse(JSON.stringify(db)) as PersistedDatabase;
+    const writeTask = pgWriteQueue.then(() => saveDatabaseToPostgres(snapshot));
+    pgWriteQueue = writeTask.catch(() => undefined);
+    try {
+      await writeTask;
+    } catch (err) {
+      db.updatedAt = previousUpdatedAt;
+      console.error(`[DEVNAPP Server] Failed to persist state to PostgreSQL: ${sanitizeServerErrorName(err)}`);
+      throw new Error(GENERIC_PERSIST_ERROR);
+    }
+    return;
+  }
+  try {
+    saveDatabaseToDisk(currentStorePath, db);
+  } catch (err) {
+    db.updatedAt = previousUpdatedAt;
+    console.error(`[DEVNAPP Server] Failed to persist state to disk: ${sanitizeServerErrorName(err)}`);
+    throw new Error(GENERIC_PERSIST_ERROR);
+  }
+}
+
+async function persistOrRespondError(res: Response, rollback?: () => void): Promise<boolean> {
+  try {
+    await persistDb();
+    return true;
+  } catch {
+    if (rollback) rollback();
+    res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    return false;
+  }
 }
 
 export function getStorePath(): string {
@@ -250,6 +317,7 @@ export function getDbRoles(): Role[] {
 }
 
 export function resetServerState(options?: { storePath?: string }) {
+  persistOverride = null;
   if (options?.storePath) {
     usePostgres = false;
     pgInitialized = false;
@@ -258,7 +326,11 @@ export function resetServerState(options?: { storePath?: string }) {
   }
   db = createSeedDatabase(getEnvAdminPasswordHash());
   activeSessions = new Map<string, SessionRecord>();
-  persistDb();
+  if (usePostgres) {
+    void persistDb().catch(() => undefined);
+  } else {
+    saveDatabaseToDisk(currentStorePath, db);
+  }
 }
 
 export function reloadServerStateFromDisk(storePath?: string) {
@@ -321,11 +393,18 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
   if (token.split('.').length === 3) {
     try {
       const decoded = await adminAuth.verifyIdToken(token);
-      if (decoded.email) {
+      if (
+        decoded.email &&
+        decoded.email_verified === true &&
+        passesOptionalGoogleDomainRestriction(decoded.email)
+      ) {
         let user = db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase());
         if (!user && usePostgres) {
-          user = await linkOrCreateFirebaseUser(decoded.uid, decoded.email, decoded.name);
-          db.users.push(user);
+          const linked = await linkExistingFirebaseUser(decoded.uid, decoded.email);
+          if (linked) {
+            user = linked;
+            db.users.push(user);
+          }
         }
         if (user && user.active) {
           (req as AuthenticatedRequest).auth = { user, tokenId: `fb:${decoded.uid}`, token };
@@ -414,6 +493,46 @@ export async function createExpressApp() {
     next();
   });
 
+  const apiGeneralLimiter = createRateLimiter({
+    windowMs: 60 * 1000,
+    max: 300,
+  });
+  const loginIpLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: 'Trop de tentatives de connexion. Réessayez dans quelques minutes.',
+  });
+  const loginEmailLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    keyGenerator: (req) => {
+      const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+      return `${req.ip || 'unknown'}:${email}`;
+    },
+    message: 'Trop de tentatives de connexion pour ce compte. Réessayez dans quelques minutes.',
+  });
+  const firebaseLoginLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    message: 'Trop de tentatives de connexion Google. Réessayez dans quelques minutes.',
+  });
+  const setupLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    message: 'Trop de tentatives de configuration initiale. Réessayez plus tard.',
+  });
+  const sheetsSyncLimiter = createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    keyGenerator: (req) => (req as AuthenticatedRequest).auth?.user.id || req.ip || 'unknown',
+    message: 'Trop de synchronisations demandées. Veuillez patienter.',
+  });
+
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/health') return next();
+    return apiGeneralLimiter(req, res, next);
+  });
+
   // Lazily load PostgreSQL state on first API request (never runs startup probe on module import)
   app.use('/api', async (req, res, next) => {
     if (req.path === '/health' || !usePostgres || pgInitialized) {
@@ -423,7 +542,7 @@ export async function createExpressApp() {
       await ensurePostgresLoaded();
       next();
     } catch (error) {
-      console.error('[DEVNAPP Server] Database initialization failed:', error);
+      console.error(`[DEVNAPP Server] Database initialization failed: ${sanitizeServerErrorName(error)}`);
       res.status(503).json({
         success: false,
         error: 'Base de données temporairement indisponible.',
@@ -442,22 +561,43 @@ export async function createExpressApp() {
   });
 
   // --- FIRST-RUN ADMIN BOOTSTRAP ---
+  const isRuntimeSetupAllowed = (): boolean => {
+    if (process.env.NODE_ENV !== 'production') return true;
+    return process.env.ALLOW_RUNTIME_ADMIN_SETUP === 'true' || Boolean((process.env.SETUP_TOKEN || '').trim());
+  };
+
   app.get('/api/auth/bootstrap-status', (_req, res) => {
-    const superAdmin = getPrimarySuperAdmin();
     res.json({
       success: true,
-      needsSetup: isSetupNeeded(),
+      needsSetup: isSetupNeeded() && isRuntimeSetupAllowed(),
       envConfigured: Boolean(getEnvAdminPassword()),
-      adminEmail: superAdmin?.email || 'superadmin@devnapp.ma',
     });
   });
 
-  app.post('/api/auth/setup', (req, res) => {
-    if (!isSetupNeeded()) {
+  app.post('/api/auth/setup', setupLimiter, async (req, res) => {
+    if (!isSetupNeeded() || !isRuntimeSetupAllowed()) {
       return res.status(403).json({
         success: false,
         error: 'La configuration initiale est déjà verrouillée.',
       });
+    }
+
+    const expectedSetupToken = (process.env.SETUP_TOKEN || '').trim();
+    if (process.env.NODE_ENV === 'production' && expectedSetupToken) {
+      const provided =
+        typeof req.headers['x-setup-token'] === 'string'
+          ? req.headers['x-setup-token'].trim()
+          : typeof req.body?.setupToken === 'string'
+            ? req.body.setupToken.trim()
+            : '';
+      const a = Buffer.from(provided);
+      const b = Buffer.from(expectedSetupToken);
+      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Jeton de configuration initiale invalide.',
+        });
+      }
     }
 
     const { password, confirmPassword } = req.body || {};
@@ -482,13 +622,19 @@ export async function createExpressApp() {
       });
     }
 
+    const prevAdmin = { ...superAdmin };
+    const prevBootstrapped = db.adminBootstrapped;
     superAdmin.passwordHash = hashPassword(password);
     superAdmin.failed_attempts = 0;
     superAdmin.locked_until = null;
     superAdmin.must_change_password = false;
     superAdmin.last_login = new Date().toISOString().replace('T', ' ').slice(0, 16);
     db.adminBootstrapped = true;
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      Object.assign(superAdmin, prevAdmin);
+      db.adminBootstrapped = prevBootstrapped;
+    });
+    if (!saved) return;
 
     const { token, expiresAt } = issueSessionToken(superAdmin.id);
     const userRole = findRole(superAdmin.role_id || superAdmin.role, db.roles);
@@ -504,28 +650,32 @@ export async function createExpressApp() {
   });
 
   // --- AUTHENTICATION & SESSION ---
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', loginIpLimiter, loginEmailLimiter, async (req, res) => {
     const { email, password } = req.body || {};
     if (typeof email !== 'string' || !email.trim() || typeof password !== 'string' || !password) {
       return res.status(400).json({ success: false, error: 'Email et mot de passe obligatoires.' });
     }
 
     const user = db.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase());
-    if (!user) {
+    if (!user || !user.active) {
       return res.status(401).json({ success: false, error: 'Identifiants invalides.' });
     }
 
-    if (!user.active) {
-      return res.status(403).json({
-        success: false,
-        error: 'Compte utilisateur suspendu. Contactez un administrateur.',
+    const lockState = evaluateAccountLock(user);
+    if (lockState.expired) {
+      const prevFailed = user.failed_attempts;
+      const prevLocked = user.locked_until;
+      user.failed_attempts = 0;
+      user.locked_until = null;
+      const saved = await persistOrRespondError(res, () => {
+        user.failed_attempts = prevFailed;
+        user.locked_until = prevLocked;
       });
-    }
-
-    if (user.failed_attempts >= 5 || Boolean(user.locked_until)) {
-      return res.status(403).json({
+      if (!saved) return;
+    } else if (lockState.locked) {
+      return res.status(429).json({
         success: false,
-        error: 'Compte verrouillé après 5 tentatives échouées (AUTH-2).',
+        error: 'Compte temporairement verrouillé après plusieurs tentatives échouées. Réessayez plus tard.',
       });
     }
 
@@ -538,20 +688,35 @@ export async function createExpressApp() {
 
     const validPassword = isEnvSuperAdminMatch || verifyPassword(password, user.passwordHash);
     if (!validPassword) {
+      const prevFailed = user.failed_attempts;
+      const prevLocked = user.locked_until;
       user.failed_attempts += 1;
-      persistDb();
+      if (user.failed_attempts >= MAX_LOGIN_ATTEMPTS) {
+        user.locked_until = new Date(Date.now() + LOCKOUT_DURATION_MS).toISOString();
+      }
+      const saved = await persistOrRespondError(res, () => {
+        user.failed_attempts = prevFailed;
+        user.locked_until = prevLocked;
+      });
+      if (!saved) return;
       return res.status(401).json({
         success: false,
-        error: user.passwordHash
-          ? 'Identifiants invalides.'
-          : 'Mot de passe non initialisé pour ce compte. Demandez à un administrateur de définir un mot de passe.',
+        error: 'Identifiants invalides.',
       });
     }
 
+    const prevFailed = user.failed_attempts;
+    const prevLocked = user.locked_until;
+    const prevLastLogin = user.last_login;
     user.failed_attempts = 0;
     user.locked_until = null;
     user.last_login = new Date().toISOString().replace('T', ' ').slice(0, 16);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      user.failed_attempts = prevFailed;
+      user.locked_until = prevLocked;
+      user.last_login = prevLastLogin;
+    });
+    if (!saved) return;
 
     const { token, expiresAt } = issueSessionToken(user.id);
     const userRole = findRole(user.role_id || user.role, db.roles);
@@ -566,48 +731,43 @@ export async function createExpressApp() {
     });
   });
 
-  app.post('/api/auth/firebase', async (req, res) => {
+  app.post('/api/auth/firebase', firebaseLoginLimiter, async (req, res) => {
     const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
     if (!idToken) {
       return res.status(400).json({ success: false, error: 'Jeton Firebase manquant.' });
     }
     try {
       const decoded = await adminAuth.verifyIdToken(idToken);
-      if (!decoded.email) {
-        return res.status(401).json({ success: false, error: 'Compte Google sans adresse email vérifiée.' });
-      }
-      let user = usePostgres
-        ? await linkOrCreateFirebaseUser(decoded.uid, decoded.email, decoded.name)
-        : db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase());
-
-      if (!user) {
-        user = {
-          id: generateNextId('USR'),
-          name: decoded.name || decoded.email.split('@')[0],
-          email: decoded.email.toLowerCase(),
-          role: 'employe',
-          role_id: 'ROLE-008',
-          employee_id: '',
-          active: true,
-          failed_attempts: 0,
-          locked_until: null,
-          must_change_password: false,
-          created_at: new Date().toISOString().split('T')[0],
-        };
-        db.users.push(user);
-        persistDb();
-      } else {
-        const existingIdx = db.users.findIndex((u) => u.id === user!.id);
-        if (existingIdx >= 0) db.users[existingIdx] = user;
-        else db.users.push(user);
+      if (
+        !decoded.email ||
+        decoded.email_verified !== true ||
+        !passesOptionalGoogleDomainRestriction(decoded.email)
+      ) {
+        return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
       }
 
-      if (!user.active) {
-        return res.status(403).json({
-          success: false,
-          error: 'Compte utilisateur suspendu. Contactez un administrateur.',
-        });
+      const user = usePostgres
+        ? await linkExistingFirebaseUser(decoded.uid, decoded.email)
+        : db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase()) || null;
+
+      if (!user || !user.active) {
+        return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
       }
+
+      const existingIdx = db.users.findIndex((u) => u.id === user.id);
+      const prevUser = existingIdx >= 0 ? { ...db.users[existingIdx] } : null;
+      const updatedUser: StoredUser = {
+        ...user,
+        last_login: new Date().toISOString().replace('T', ' ').slice(0, 16),
+      };
+      if (existingIdx >= 0) db.users[existingIdx] = updatedUser;
+      else db.users.push(updatedUser);
+
+      const saved = await persistOrRespondError(res, () => {
+        if (existingIdx >= 0 && prevUser) db.users[existingIdx] = prevUser;
+        else db.users = db.users.filter((u) => u.id !== updatedUser.id);
+      });
+      if (!saved) return;
 
       const { token, expiresAt } = issueSessionToken(user.id);
       const userRole = findRole(user.role_id || user.role, db.roles);
@@ -620,8 +780,9 @@ export async function createExpressApp() {
         permissions: userRole ? userRole.permissions : [],
       });
     } catch (error) {
-      console.error('[DEVNAPP Auth] Firebase ID token verification failed:', error);
-      return res.status(401).json({ success: false, error: 'Authentification Google invalide.' });
+      const code = (error as { code?: string; message?: string })?.code || 'verify_failed';
+      console.error(`[DEVNAPP Auth] Firebase ID token verification failed (${code}).`);
+      return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
     }
   });
 
@@ -645,22 +806,30 @@ export async function createExpressApp() {
   });
 
   // --- ERP BOOTSTRAP & ATOMIC SYNC API ---
-  app.get('/api/erp/bootstrap', requireAuth, (_req, res) => {
+  app.get('/api/erp/bootstrap', requireAuth, (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     res.json({
       success: true,
-      data: extractBusinessSnapshot(db),
+      data: filterBootstrapForUser(extractBusinessSnapshot(db), auth.user, db.roles),
       updatedAt: db.updatedAt,
     });
   });
 
-  app.put('/api/erp/sync', requireAuth, (req, res) => {
+  app.put('/api/erp/sync', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const payload = req.body;
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return res.status(400).json({ success: false, error: 'Charge utile de synchronisation invalide.' });
     }
 
-    const keys = Object.keys(payload) as Array<keyof ErpBusinessState>;
+    if ('auditLogs' in payload) {
+      return res.status(403).json({
+        success: false,
+        error: 'Le journal d’audit est en lecture seule et ne peut pas être remplacé depuis le client.',
+      });
+    }
+
+    const keys = Object.keys(payload) as Array<keyof typeof COLLECTION_WRITE_PERMISSIONS>;
     const validKeys = keys.filter((k) => k in COLLECTION_WRITE_PERMISSIONS);
     if (validKeys.length === 0) {
       return res.status(400).json({ success: false, error: 'Aucune collection métier valide fournie.' });
@@ -679,22 +848,137 @@ export async function createExpressApp() {
       }
     }
 
-    const updatedKeys: string[] = [];
+    const callerIsAdmin = isAdminLevelRole(auth.user.role, db.roles);
+    const ownEmployeeId = (auth.user.employee_id || '').trim();
+
+    const staged: Record<string, unknown> = {};
     for (const key of validKeys) {
       const value = payload[key];
-      if (key === 'settings' || key === 'counters') {
+      if (key === 'settings') {
+        if (!callerIsAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: 'Seul un administrateur peut modifier les paramètres généraux.',
+          });
+        }
         if (value && typeof value === 'object' && !Array.isArray(value)) {
-          (db as any)[key] = { ...(db as any)[key], ...value };
-          updatedKeys.push(key);
+          const incomingSettings = value as Record<string, unknown>;
+          if (
+            typeof incomingSettings.sheets_webhook_url === 'string' &&
+            incomingSettings.sheets_webhook_url.trim() !== ''
+          ) {
+            const check = await validateSheetsWebhookUrlStrict(incomingSettings.sheets_webhook_url.trim());
+            if (!check.valid) {
+              return res.status(400).json({
+                success: false,
+                error: `URL webhook refusée : ${check.reason}`,
+              });
+            }
+          }
+          staged.settings = { ...db.settings, ...incomingSettings };
+        }
+      } else if (key === 'counters') {
+        if (!callerIsAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: 'Remplacement des compteurs réservé aux administrateurs.',
+          });
+        }
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          const nextCounters = { ...db.counters };
+          for (const cKey of ['invoice', 'quote', 'creditNote', 'contract'] as const) {
+            const candidate = (value as Record<string, unknown>)[cKey];
+            if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= nextCounters[cKey]) {
+              nextCounters[cKey] = candidate;
+            }
+          }
+          staged.counters = nextCounters;
+        }
+      } else if (key === 'dailyReports' && Array.isArray(value)) {
+        if (callerIsAdmin) {
+          staged.dailyReports = mergeCollectionRowsById(db.dailyReports, value);
+        } else if (ownEmployeeId) {
+          const existingById = new Map(db.dailyReports.map((r) => [r.id, r]));
+          for (const raw of value) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+            const rec = raw as Record<string, unknown>;
+            if (rec.employee_id !== ownEmployeeId) {
+              return res.status(403).json({
+                success: false,
+                error: 'Vous ne pouvez modifier que vos propres rapports journaliers.',
+              });
+            }
+            const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+            const existing = id ? existingById.get(id) : undefined;
+            if (existing && existing.employee_id !== ownEmployeeId) {
+              return res.status(403).json({
+                success: false,
+                error: 'Accès refusé à ce rapport journalier.',
+              });
+            }
+          }
+          staged.dailyReports = mergeCollectionRowsById(db.dailyReports, value);
+        } else {
+          return res.status(403).json({
+            success: false,
+            error: 'Aucun profil employé associé pour modifier des rapports journaliers.',
+          });
+        }
+      } else if (key === 'siteVisits' && Array.isArray(value)) {
+        if (callerIsAdmin) {
+          staged.siteVisits = mergeCollectionRowsById(db.siteVisits, value);
+        } else if (ownEmployeeId) {
+          const existingById = new Map(db.siteVisits.map((v) => [v.id, v]));
+          for (const raw of value) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+            const rec = raw as Record<string, unknown>;
+            if (rec.employee_id !== ownEmployeeId) {
+              return res.status(403).json({
+                success: false,
+                error: 'Vous ne pouvez modifier que vos propres visites terrain.',
+              });
+            }
+            const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+            const existing = id ? existingById.get(id) : undefined;
+            if (existing && existing.employee_id !== ownEmployeeId) {
+              return res.status(403).json({
+                success: false,
+                error: 'Accès refusé à cette visite terrain.',
+              });
+            }
+          }
+          staged.siteVisits = mergeCollectionRowsById(db.siteVisits, value);
+        } else {
+          return res.status(403).json({
+            success: false,
+            error: 'Aucun profil employé associé pour modifier des visites terrain.',
+          });
         }
       } else if (Array.isArray(value)) {
-        (db as any)[key] = value;
-        updatedKeys.push(key);
+        if (!callerIsAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: `Remplacement de la collection "${key}" réservé aux administrateurs.`,
+          });
+        }
+        const existingRows = Array.isArray((db as any)[key]) ? (db as any)[key] : [];
+        staged[key] = mergeCollectionRowsById(existingRows, value);
       }
     }
 
+    const updatedKeys = Object.keys(staged);
     if (updatedKeys.length > 0) {
-      persistDb();
+      const previousValues: Record<string, unknown> = {};
+      for (const key of updatedKeys) {
+        previousValues[key] = (db as any)[key];
+        (db as any)[key] = staged[key];
+      }
+      const saved = await persistOrRespondError(res, () => {
+        for (const key of updatedKeys) {
+          (db as any)[key] = previousValues[key];
+        }
+      });
+      if (!saved) return;
     }
 
     return res.json({
@@ -706,11 +990,45 @@ export async function createExpressApp() {
 
   // --- BUSINESS REST ENDPOINTS ---
   // Clients
-  app.get('/api/clients', requireAuth, (_req, res) => {
-    res.json({ success: true, data: db.clients });
-  });
+  app.get(
+    '/api/clients',
+    enforcePermission(
+      'manage_clients',
+      'manage_projects',
+      'manage_contracts',
+      'manage_invoices',
+      'manage_quotes',
+      'manage_reminders',
+      'manage_site_visits'
+    ),
+    (req, res) => {
+      const auth = (req as AuthenticatedRequest).auth!;
+      const fullAccess = [
+        'manage_clients',
+        'manage_projects',
+        'manage_contracts',
+        'manage_invoices',
+        'manage_quotes',
+        'manage_reminders',
+      ].some((p) => hasPermission(auth.user.role, p as PermissionKey, db.roles));
+      if (fullAccess) {
+        return res.json({ success: true, data: db.clients });
+      }
+      const minimal = db.clients.map((c) => ({
+        ...c,
+        ice: '',
+        if: '',
+        rc: '',
+        email: '',
+        telephone: '',
+        adresse: '',
+        notes: '',
+      }));
+      res.json({ success: true, data: minimal });
+    }
+  );
 
-  app.post('/api/clients', enforcePermission('manage_clients'), (req, res) => {
+  app.post('/api/clients', enforcePermission('manage_clients'), async (req, res) => {
     const body = req.body || {};
     const raisonSociale = typeof body.raison_sociale === 'string' ? body.raison_sociale.trim() : '';
     if (!raisonSociale) {
@@ -756,17 +1074,23 @@ export async function createExpressApp() {
     };
 
     db.clients.unshift(newClient);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.clients = db.clients.filter((c) => c.id !== newClient.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: newClient });
   });
 
-  app.put('/api/clients/:id', enforcePermission('manage_clients'), (req, res) => {
+  app.put('/api/clients/:id', enforcePermission('manage_clients'), async (req, res) => {
     const clientId = req.params.id;
     const target = db.clients.find((c) => c.id === clientId);
     if (!target) {
       return res.status(404).json({ success: false, error: 'Client introuvable.' });
     }
     const body = req.body || {};
+    const idx = db.clients.indexOf(target);
+    const prevClient = { ...target };
+    const updatedClient: Client = { ...target };
     if (typeof body.raison_sociale === 'string') {
       const nextName = body.raison_sociale.trim();
       if (!nextName) {
@@ -775,14 +1099,14 @@ export async function createExpressApp() {
       if (db.clients.some((c) => c.id !== clientId && c.raison_sociale.toLowerCase() === nextName.toLowerCase())) {
         return res.status(400).json({ success: false, error: 'Un autre client porte déjà cette raison sociale.' });
       }
-      target.raison_sociale = nextName;
+      updatedClient.raison_sociale = nextName;
     }
     if (typeof body.ice === 'string') {
       const nextIce = body.ice.trim();
       if (nextIce && db.clients.some((c) => c.id !== clientId && c.ice.trim() === nextIce)) {
         return res.status(400).json({ success: false, error: 'Un autre client utilise déjà cet ICE.' });
       }
-      target.ice = nextIce;
+      updatedClient.ice = nextIce;
     }
     const editableFields: Array<keyof Client> = [
       'type',
@@ -800,14 +1124,18 @@ export async function createExpressApp() {
     ];
     for (const field of editableFields) {
       if (body[field] !== undefined) {
-        (target as any)[field] = body[field];
+        (updatedClient as any)[field] = body[field];
       }
     }
-    persistDb();
-    res.json({ success: true, data: target });
+    db.clients[idx] = updatedClient;
+    const saved = await persistOrRespondError(res, () => {
+      db.clients[idx] = prevClient;
+    });
+    if (!saved) return;
+    res.json({ success: true, data: updatedClient });
   });
 
-  app.delete('/api/clients/:id', enforcePermission('manage_clients'), (req, res) => {
+  app.delete('/api/clients/:id', enforcePermission('manage_clients'), async (req, res) => {
     const clientId = req.params.id;
     const check = canDeleteClientSafely(clientId, db.projects, db.contracts, db.invoices);
     if (!check.allowed) {
@@ -821,96 +1149,151 @@ export async function createExpressApp() {
     if (idx === -1) {
       return res.status(404).json({ success: false, error: 'Client introuvable.' });
     }
+    const prevClients = [...db.clients];
     db.clients.splice(idx, 1);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.clients = prevClients;
+    });
+    if (!saved) return;
     res.json({ success: true, message: 'Client supprimé.' });
   });
 
   // Projects
-  app.get('/api/projects', requireAuth, (_req, res) => {
+  app.get('/api/projects', enforcePermission('manage_projects', 'manage_contracts', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.projects });
   });
-  app.post('/api/projects', enforcePermission('manage_projects'), (req, res) => {
+  app.post('/api/projects', enforcePermission('manage_projects'), async (req, res) => {
     const body = req.body || {};
     if (!body.client_id || !body.nom_systeme) {
       return res.status(400).json({ success: false, error: 'client_id et nom_systeme sont obligatoires.' });
     }
     const project = { ...body, id: body.id || generateNextId('PRJ', db.projects.map((p) => p.id)) };
     db.projects.unshift(project);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.projects = db.projects.filter((p) => p.id !== project.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: project });
   });
-  app.put('/api/projects/:id', enforcePermission('manage_projects'), (req, res) => {
+  app.put('/api/projects/:id', enforcePermission('manage_projects'), async (req, res) => {
     const idx = db.projects.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Projet introuvable.' });
-    db.projects[idx] = { ...db.projects[idx], ...(req.body || {}), id: db.projects[idx].id };
-    persistDb();
+    const prev = db.projects[idx];
+    db.projects[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.projects[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.projects[idx] });
   });
 
   // Contracts
-  app.get('/api/contracts', requireAuth, (_req, res) => {
+  app.get('/api/contracts', enforcePermission('manage_contracts', 'cancel_pack', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.contracts });
   });
-  app.post('/api/contracts', enforcePermission('manage_contracts'), (req, res) => {
+  app.post('/api/contracts', enforcePermission('manage_contracts'), async (req, res) => {
     const body = req.body || {};
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
     const contract = { ...body, id: body.id || generateNextId('CTR', db.contracts.map((c) => c.id)) };
     db.contracts.unshift(contract);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.contracts = db.contracts.filter((c) => c.id !== contract.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: contract });
   });
-  app.put('/api/contracts/:id', enforcePermission('manage_contracts'), (req, res) => {
+  app.put('/api/contracts/:id', enforcePermission('manage_contracts'), async (req, res) => {
     const idx = db.contracts.findIndex((c) => c.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
-    db.contracts[idx] = { ...db.contracts[idx], ...(req.body || {}), id: db.contracts[idx].id };
-    persistDb();
+    const prev = db.contracts[idx];
+    db.contracts[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.contracts[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.contracts[idx] });
   });
 
   // Invoices
-  app.get('/api/invoices', requireAuth, (_req, res) => {
+  app.get('/api/invoices', enforcePermission('manage_invoices', 'manage_reminders', 'cancel_extras', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.invoices });
   });
-  app.post('/api/invoices', enforcePermission('manage_invoices'), (req, res) => {
+  app.post('/api/invoices', enforcePermission('manage_invoices'), async (req, res) => {
     const body = req.body || {};
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
     const invoice = { ...body, id: body.id || generateNextId('INV', db.invoices.map((i) => i.id)) };
     db.invoices.unshift(invoice);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.invoices = db.invoices.filter((i) => i.id !== invoice.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: invoice });
   });
-  app.put('/api/invoices/:id', enforcePermission('manage_invoices'), (req, res) => {
+  app.put('/api/invoices/:id', enforcePermission('manage_invoices'), async (req, res) => {
     const idx = db.invoices.findIndex((i) => i.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
-    db.invoices[idx] = { ...db.invoices[idx], ...(req.body || {}), id: db.invoices[idx].id };
-    persistDb();
+    const prev = db.invoices[idx];
+    db.invoices[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.invoices[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.invoices[idx] });
   });
 
   // Employees
-  app.get('/api/employees', requireAuth, (_req, res) => {
-    res.json({ success: true, data: db.employees });
-  });
-  app.post('/api/employees', enforcePermission('manage_employees'), (req, res) => {
+  app.get(
+    '/api/employees',
+    enforcePermission('manage_employees', 'manage_payroll', 'manage_team_reports', 'manage_projects'),
+    (req, res) => {
+      const auth = (req as AuthenticatedRequest).auth!;
+      const fullAccess =
+        hasPermission(auth.user.role, 'manage_employees', db.roles) ||
+        hasPermission(auth.user.role, 'manage_payroll', db.roles);
+      if (fullAccess) {
+        return res.json({ success: true, data: db.employees });
+      }
+      const scrubbed = db.employees.map((e) => ({
+        ...e,
+        date_naissance: '',
+        salaire_brut_base: 0,
+        salaire_net_base: 0,
+        hourly_cost: 0,
+        rib: '',
+        cin: '',
+        numero_cnss: '',
+        adresse: '',
+        telephone: '',
+      }));
+      res.json({ success: true, data: scrubbed });
+    }
+  );
+  app.post('/api/employees', enforcePermission('manage_employees'), async (req, res) => {
     const body = req.body || {};
     if (!body.nom || !body.prenom) {
       return res.status(400).json({ success: false, error: 'Nom et prénom sont obligatoires.' });
     }
     const employee = { ...body, id: body.id || generateNextId('EMP', db.employees.map((e) => e.id)) };
     db.employees.push(employee);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.employees = db.employees.filter((e) => e.id !== employee.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: employee });
   });
-  app.put('/api/employees/:id', enforcePermission('manage_employees'), (req, res) => {
+  app.put('/api/employees/:id', enforcePermission('manage_employees'), async (req, res) => {
     const idx = db.employees.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Employé introuvable.' });
-    db.employees[idx] = { ...db.employees[idx], ...(req.body || {}), id: db.employees[idx].id };
-    persistDb();
+    const prev = db.employees[idx];
+    db.employees[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.employees[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.employees[idx] });
   });
 
@@ -918,139 +1301,240 @@ export async function createExpressApp() {
   app.get('/api/payrolls', enforcePermission('manage_payroll', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.payrolls });
   });
-  app.post('/api/payrolls', enforcePermission('manage_payroll'), (req, res) => {
+  app.post('/api/payrolls', enforcePermission('manage_payroll'), async (req, res) => {
     const body = req.body || {};
     if (!body.employee_id || !body.mois) {
       return res.status(400).json({ success: false, error: 'employee_id et mois sont obligatoires.' });
     }
     const payroll = { ...body, id: body.id || generateNextId('PAY', db.payrolls.map((p) => p.id)) };
     db.payrolls.unshift(payroll);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.payrolls = db.payrolls.filter((p) => p.id !== payroll.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: payroll });
   });
-  app.put('/api/payrolls/:id', enforcePermission('manage_payroll'), (req, res) => {
+  app.put('/api/payrolls/:id', enforcePermission('manage_payroll'), async (req, res) => {
     const idx = db.payrolls.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Bulletin de paie introuvable.' });
-    db.payrolls[idx] = { ...db.payrolls[idx], ...(req.body || {}), id: db.payrolls[idx].id };
-    persistDb();
+    const prev = db.payrolls[idx];
+    db.payrolls[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.payrolls[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.payrolls[idx] });
   });
 
   // Quotes (Devis)
-  app.get('/api/quotes', requireAuth, (_req, res) => {
+  app.get('/api/quotes', enforcePermission('manage_quotes', 'manage_invoices', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.quotes });
   });
-  app.post('/api/quotes', enforcePermission('manage_quotes'), (req, res) => {
+  app.post('/api/quotes', enforcePermission('manage_quotes'), async (req, res) => {
     const body = req.body || {};
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
     const quote = { ...body, id: body.id || generateNextId('QUO') };
     db.quotes.unshift(quote);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.quotes = db.quotes.filter((q) => q.id !== quote.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: quote });
   });
-  app.put('/api/quotes/:id', enforcePermission('manage_quotes'), (req, res) => {
+  app.put('/api/quotes/:id', enforcePermission('manage_quotes'), async (req, res) => {
     const idx = db.quotes.findIndex((q) => q.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
-    db.quotes[idx] = { ...db.quotes[idx], ...(req.body || {}), id: db.quotes[idx].id };
-    persistDb();
+    const prev = db.quotes[idx];
+    db.quotes[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.quotes[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.quotes[idx] });
   });
 
   // Payments (Paiements)
-  app.get('/api/payments', requireAuth, (_req, res) => {
+  app.get('/api/payments', enforcePermission('manage_invoices', 'manage_reminders', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.payments });
   });
-  app.post('/api/payments', enforcePermission('manage_invoices'), (req, res) => {
+  app.post('/api/payments', enforcePermission('manage_invoices'), async (req, res) => {
     const body = req.body || {};
     if (!body.invoice_id || !body.client_id) {
       return res.status(400).json({ success: false, error: 'invoice_id et client_id sont obligatoires.' });
     }
     const payment = { ...body, id: body.id || generateNextId('PAYM') };
     db.payments.unshift(payment);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.payments = db.payments.filter((p) => p.id !== payment.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: payment });
   });
-  app.put('/api/payments/:id', enforcePermission('manage_invoices'), (req, res) => {
+  app.put('/api/payments/:id', enforcePermission('manage_invoices'), async (req, res) => {
     const idx = db.payments.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Paiement introuvable.' });
-    db.payments[idx] = { ...db.payments[idx], ...(req.body || {}), id: db.payments[idx].id };
-    persistDb();
+    const prev = db.payments[idx];
+    db.payments[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.payments[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.payments[idx] });
   });
 
   // Expenses (Charges)
-  app.get('/api/expenses', requireAuth, (_req, res) => {
+  app.get('/api/expenses', enforcePermission('manage_expenses', 'view_reports_exports'), (_req, res) => {
     res.json({ success: true, data: db.expenses });
   });
-  app.post('/api/expenses', enforcePermission('manage_expenses'), (req, res) => {
+  app.post('/api/expenses', enforcePermission('manage_expenses'), async (req, res) => {
     const body = req.body || {};
     if (!body.libelle) {
       return res.status(400).json({ success: false, error: 'Le libellé est obligatoire.' });
     }
     const expense = { ...body, id: body.id || generateNextId('EXP') };
     db.expenses.unshift(expense);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.expenses = db.expenses.filter((e) => e.id !== expense.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: expense });
   });
-  app.put('/api/expenses/:id', enforcePermission('manage_expenses'), (req, res) => {
+  app.put('/api/expenses/:id', enforcePermission('manage_expenses'), async (req, res) => {
     const idx = db.expenses.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Charge introuvable.' });
-    db.expenses[idx] = { ...db.expenses[idx], ...(req.body || {}), id: db.expenses[idx].id };
-    persistDb();
+    const prev = db.expenses[idx];
+    db.expenses[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.expenses[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.expenses[idx] });
   });
 
   // Daily Reports (Rapports journaliers)
-  app.get('/api/daily-reports', requireAuth, (_req, res) => {
-    res.json({ success: true, data: db.dailyReports });
+  app.get('/api/daily-reports', requireAuth, (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const canSeeAll =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'view_reports_exports', db.roles);
+    if (canSeeAll) {
+      return res.json({ success: true, data: db.dailyReports });
+    }
+    const ownId = (auth.user.employee_id || '').trim();
+    res.json({ success: true, data: ownId ? db.dailyReports.filter((r) => r.employee_id === ownId) : [] });
   });
-  app.post('/api/daily-reports', enforcePermission('fill_daily_report'), (req, res) => {
+  app.post('/api/daily-reports', enforcePermission('fill_daily_report'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = req.body || {};
     if (!body.employee_id || !body.date) {
       return res.status(400).json({ success: false, error: 'employee_id et date sont obligatoires.' });
     }
+    const canManageTeam = hasPermission(auth.user.role, 'manage_team_reports', db.roles);
+    if (!canManageTeam && body.employee_id !== auth.user.employee_id) {
+      return res.status(403).json({ success: false, error: 'Vous ne pouvez saisir que votre propre rapport journalier.' });
+    }
     const report = { ...body, id: body.id || generateNextId('REP') };
     db.dailyReports.unshift(report);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.dailyReports = db.dailyReports.filter((r) => r.id !== report.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: report });
   });
-  app.put('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), (req, res) => {
+  app.put('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.dailyReports.findIndex((r) => r.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Rapport introuvable.' });
-    db.dailyReports[idx] = { ...db.dailyReports[idx], ...(req.body || {}), id: db.dailyReports[idx].id };
-    persistDb();
+    const canManageTeam = hasPermission(auth.user.role, 'manage_team_reports', db.roles);
+    if (!canManageTeam && db.dailyReports[idx].employee_id !== auth.user.employee_id) {
+      return res.status(403).json({ success: false, error: 'Accès refusé à ce rapport journalier.' });
+    }
+    const prev = db.dailyReports[idx];
+    db.dailyReports[idx] = {
+      ...prev,
+      ...(req.body || {}),
+      id: prev.id,
+      employee_id: canManageTeam ? (req.body?.employee_id || prev.employee_id) : prev.employee_id,
+    };
+    const saved = await persistOrRespondError(res, () => {
+      db.dailyReports[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.dailyReports[idx] });
   });
 
   // Site Visits (Déplacements & visites terrain)
-  app.get('/api/site-visits', requireAuth, (_req, res) => {
-    res.json({ success: true, data: db.siteVisits });
+  app.get('/api/site-visits', requireAuth, (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const canSeeAll =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'manage_projects', db.roles) ||
+      hasPermission(auth.user.role, 'view_reports_exports', db.roles);
+    if (canSeeAll) {
+      return res.json({ success: true, data: db.siteVisits });
+    }
+    const ownId = (auth.user.employee_id || '').trim();
+    res.json({ success: true, data: ownId ? db.siteVisits.filter((v) => v.employee_id === ownId) : [] });
   });
-  app.post('/api/site-visits', enforcePermission('manage_site_visits'), (req, res) => {
+  app.post('/api/site-visits', enforcePermission('manage_site_visits'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = req.body || {};
     if (!body.employee_id || !body.client_id || !body.date) {
       return res.status(400).json({ success: false, error: 'employee_id, client_id et date sont obligatoires.' });
     }
+    const canManageTeam =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'manage_projects', db.roles);
+    if (!canManageTeam && body.employee_id !== auth.user.employee_id) {
+      return res.status(403).json({ success: false, error: 'Vous ne pouvez enregistrer que vos propres déplacements.' });
+    }
     const visit = { ...body, id: body.id || generateNextId('VIS') };
     db.siteVisits.unshift(visit);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.siteVisits = db.siteVisits.filter((v) => v.id !== visit.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: visit });
   });
-  app.put('/api/site-visits/:id', enforcePermission('manage_site_visits'), (req, res) => {
+  app.put('/api/site-visits/:id', enforcePermission('manage_site_visits'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
-    db.siteVisits[idx] = { ...db.siteVisits[idx], ...(req.body || {}), id: db.siteVisits[idx].id };
-    persistDb();
+    const canManageTeam =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'manage_projects', db.roles);
+    if (!canManageTeam && db.siteVisits[idx].employee_id !== auth.user.employee_id) {
+      return res.status(403).json({ success: false, error: 'Accès refusé à cette visite terrain.' });
+    }
+    const prev = db.siteVisits[idx];
+    db.siteVisits[idx] = {
+      ...prev,
+      ...(req.body || {}),
+      id: prev.id,
+      employee_id: canManageTeam ? (req.body?.employee_id || prev.employee_id) : prev.employee_id,
+    };
+    const saved = await persistOrRespondError(res, () => {
+      db.siteVisits[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.siteVisits[idx] });
   });
 
   // Attendance
-  app.get('/api/attendance', requireAuth, (_req, res) => {
-    res.json({ success: true, data: db.attendanceRecords });
+  app.get('/api/attendance', requireAuth, (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const canSeeAll =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'view_reports_exports', db.roles);
+    if (canSeeAll) {
+      return res.json({ success: true, data: db.attendanceRecords });
+    }
+    const ownId = (auth.user.employee_id || '').trim();
+    res.json({ success: true, data: ownId ? db.attendanceRecords.filter((a) => a.employee_id === ownId) : [] });
   });
-  app.post('/api/attendance', enforcePermission('manage_team_reports'), (req, res) => {
+  app.post('/api/attendance', enforcePermission('manage_team_reports'), async (req, res) => {
     const body = req.body || {};
     const statusValue = body.status || body.statut;
     if (!body.employee_id || !body.date || !statusValue) {
@@ -1064,74 +1548,100 @@ export async function createExpressApp() {
       (r) => r.employee_id === body.employee_id && r.date === body.date
     );
     if (existingIdx >= 0) {
+      const prev = db.attendanceRecords[existingIdx];
       db.attendanceRecords[existingIdx] = {
-        ...db.attendanceRecords[existingIdx],
+        ...prev,
         ...normalizedRecord,
-        id: db.attendanceRecords[existingIdx].id,
+        id: prev.id,
       };
-      persistDb();
+      const saved = await persistOrRespondError(res, () => {
+        db.attendanceRecords[existingIdx] = prev;
+      });
+      if (!saved) return;
       return res.json({ success: true, data: db.attendanceRecords[existingIdx] });
     }
     const record = { ...normalizedRecord, id: body.id || generateNextId('ATT') };
     db.attendanceRecords.unshift(record);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.attendanceRecords = db.attendanceRecords.filter((r) => r.id !== record.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: record });
   });
-  app.put('/api/attendance/:id', enforcePermission('manage_team_reports'), (req, res) => {
+  app.put('/api/attendance/:id', enforcePermission('manage_team_reports'), async (req, res) => {
     const idx = db.attendanceRecords.findIndex((r) => r.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Pointage introuvable.' });
-    db.attendanceRecords[idx] = { ...db.attendanceRecords[idx], ...(req.body || {}), id: db.attendanceRecords[idx].id };
-    persistDb();
+    const prev = db.attendanceRecords[idx];
+    db.attendanceRecords[idx] = { ...prev, ...(req.body || {}), id: prev.id };
+    const saved = await persistOrRespondError(res, () => {
+      db.attendanceRecords[idx] = prev;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.attendanceRecords[idx] });
   });
 
-  // Settings
-  app.get('/api/settings', requireAuth, (_req, res) => {
+  // Settings (full config restricted to manage_settings; non-sensitive display subset on /public)
+  app.get('/api/settings/public', requireAuth, (_req, res) => {
+    res.json({ success: true, data: filterPublicSettings(db.settings) });
+  });
+  app.get('/api/settings', enforcePermission('manage_settings'), (_req, res) => {
     res.json({ success: true, data: db.settings });
   });
-  app.put('/api/settings', enforcePermission('manage_settings'), (req, res) => {
-    if (!req.body || typeof req.body !== 'object') {
+  app.put('/api/settings', enforcePermission('manage_settings'), async (req, res) => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
       return res.status(400).json({ success: false, error: 'Paramètres invalides.' });
     }
-    db.settings = { ...db.settings, ...req.body };
-    persistDb();
+    if (typeof req.body.sheets_webhook_url === 'string' && req.body.sheets_webhook_url.trim() !== '') {
+      const check = await validateSheetsWebhookUrlStrict(req.body.sheets_webhook_url.trim());
+      if (!check.valid) {
+        return res.status(400).json({ success: false, error: `URL webhook refusée : ${check.reason}` });
+      }
+    }
+    const prevSettings = db.settings;
+    db.settings = { ...prevSettings, ...req.body };
+    const saved = await persistOrRespondError(res, () => {
+      db.settings = prevSettings;
+    });
+    if (!saved) return;
     res.json({ success: true, data: db.settings });
   });
 
-  // Audit logs
+  // Audit logs (read-only to clients except constrained append endpoint)
   app.get('/api/audit-logs', enforcePermission('view_audit_log', 'manage_settings', 'manage_users'), (_req, res) => {
     res.json({ success: true, data: db.auditLogs });
   });
-  app.post('/api/audit-logs', requireAuth, (req, res) => {
+  app.post('/api/audit-logs', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const body = req.body || {};
     const entry = {
-      id: body.id || generateNextId('LOG', db.auditLogs.map((l) => l.id)),
-      horodatage: body.horodatage || new Date().toISOString().replace('T', ' ').slice(0, 19),
+      id: generateNextId('LOG'),
+      horodatage: new Date().toISOString().replace('T', ' ').slice(0, 19),
       user_id: auth.user.id,
       user_name: auth.user.name,
-      action: body.action || 'modifier',
-      table: String(body.table || 'System'),
-      enregistrement_id: String(body.enregistrement_id || ''),
-      ancien: body.ancien || null,
-      nouveau: body.nouveau || null,
+      action: typeof body.action === 'string' ? body.action.slice(0, 40) : 'modifier',
+      table: String(body.table || 'System').slice(0, 60),
+      enregistrement_id: String(body.enregistrement_id || '').slice(0, 60),
+      ancien: null,
+      nouveau: null,
       ip: req.ip || 'server',
     };
     db.auditLogs.unshift(entry);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.auditLogs = db.auditLogs.filter((l) => l.id !== entry.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: entry });
   });
 
   // --- REAL EXTERNAL INTEGRATIONS PROXY ---
-  app.post('/api/integrations/sheets-sync', requireAuth, async (req, res) => {
+  app.post('/api/integrations/sheets-sync', enforcePermission('manage_settings'), sheetsSyncLimiter, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
-    const rawWebhookUrl =
-      typeof req.body?.webhookUrl === 'string'
-        ? req.body.webhookUrl.trim()
-        : (db.settings.sheets_webhook_url || '').trim();
+    const requestedUrl = typeof req.body?.webhookUrl === 'string' ? req.body.webhookUrl.trim() : undefined;
+    const savedUrl = (db.settings.sheets_webhook_url || '').trim();
+    const rawWebhookUrl = requestedUrl !== undefined ? requestedUrl : savedUrl;
 
-    // Always flush the current server database to disk first
-    persistDb();
+    // Always flush the current server database first
+    if (!(await persistOrRespondError(res))) return;
 
     const counts = {
       clients: db.clients.length,
@@ -1161,7 +1671,7 @@ export async function createExpressApp() {
       });
     }
 
-    const validation = validateExternalWebhookUrl(rawWebhookUrl);
+    const validation = await validateSheetsWebhookUrlStrict(rawWebhookUrl);
     if (!validation.valid) {
       return res.status(400).json({
         success: false,
@@ -1170,10 +1680,27 @@ export async function createExpressApp() {
       });
     }
 
+    // Refuse outbound requests to an unsaved override URL (must match saved setting)
+    if (requestedUrl !== undefined && savedUrl && requestedUrl !== savedUrl) {
+      return res.status(400).json({
+        success: false,
+        mode: 'error',
+        error: 'Enregistrez d’abord la nouvelle URL webhook dans Paramètres avant de synchroniser.',
+      });
+    }
+    if (requestedUrl !== undefined && !savedUrl) {
+      return res.status(400).json({
+        success: false,
+        mode: 'error',
+        error: 'Enregistrez d’abord l’URL webhook dans Paramètres avant de synchroniser.',
+      });
+    }
+
     try {
       const response = await fetch(validation.parsed!.toString(), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        redirect: 'error',
         body: JSON.stringify({
           source: 'DEVNAPP_ERP',
           triggeredBy: auth.user.email,
@@ -1213,13 +1740,13 @@ export async function createExpressApp() {
         counts,
         message: 'Synchronisation envoyée au webhook Google Sheets avec succès.',
       });
-    } catch (err) {
+    } catch {
       return res.status(502).json({
         success: false,
         mode: 'error',
         syncedAt,
         counts,
-        error: `Échec de connexion au webhook Google Sheets : ${(err as Error).message}`,
+        error: 'Échec de connexion au webhook Google Sheets.',
       });
     }
   });
@@ -1229,7 +1756,8 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.users.map(sanitizeUser) });
   });
 
-  app.post('/api/users', enforcePermission('manage_users'), (req, res) => {
+  app.post('/api/users', enforcePermission('manage_users'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const { name, email, role, employee_id, password, active } = req.body || {};
     if (typeof name !== 'string' || !name.trim() || typeof email !== 'string' || !EMAIL_REGEX.test(email.trim())) {
       return res.status(400).json({ success: false, error: 'Nom et adresse email valide sont obligatoires.' });
@@ -1241,6 +1769,13 @@ export async function createExpressApp() {
     const roleObj = findRole(role, db.roles);
     if (!roleObj) {
       return res.status(400).json({ success: false, error: 'Le rôle sélectionné est introuvable.' });
+    }
+
+    if (isSuperAdminRole(roleObj.key, db.roles) && !isSuperAdminRole(auth.user.role, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut créer un compte Super Admin.',
+      });
     }
 
     if (password !== undefined && password !== '') {
@@ -1276,11 +1811,14 @@ export async function createExpressApp() {
     };
 
     db.users.push(newUser);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.users = db.users.filter((u) => u.id !== newUser.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: sanitizeUser(newUser) });
   });
 
-  app.put('/api/users/:id', enforcePermission('manage_users'), (req, res) => {
+  app.put('/api/users/:id', enforcePermission('manage_users'), async (req, res) => {
     const userId = req.params.id;
     const auth = (req as AuthenticatedRequest).auth!;
     const userIndex = db.users.findIndex((u) => u.id === userId);
@@ -1289,7 +1827,18 @@ export async function createExpressApp() {
     }
 
     const target = db.users[userIndex];
+    const updated: StoredUser = { ...target };
+    let shouldRevokeSessions = false;
     const body = req.body || {};
+    const actorIsSuperAdmin = isSuperAdminRole(auth.user.role, db.roles);
+    const targetIsSuperAdmin = isSuperAdminRole(target.role, db.roles);
+
+    if (targetIsSuperAdmin && !actorIsSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut modifier un compte Super Admin.',
+      });
+    }
 
     if (userId === auth.user.id && body.active === false) {
       return res.status(400).json({ success: false, error: 'Vous ne pouvez pas suspendre votre propre compte.' });
@@ -1303,7 +1852,7 @@ export async function createExpressApp() {
       if (db.users.some((u) => u.id !== userId && u.email.toLowerCase() === normalizedEmail)) {
         return res.status(400).json({ success: false, error: 'Un utilisateur avec cette adresse email existe déjà.' });
       }
-      target.email = normalizedEmail;
+      updated.email = normalizedEmail;
     }
 
     if (typeof body.role === 'string' && body.role.trim()) {
@@ -1312,35 +1861,73 @@ export async function createExpressApp() {
         return res.status(400).json({ success: false, error: 'Le rôle sélectionné est introuvable.' });
       }
       if (roleObj.key !== target.role) {
+        if (userId === auth.user.id && !actorIsSuperAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: 'Vous ne pouvez pas modifier votre propre rôle.',
+          });
+        }
+        if (isSuperAdminRole(roleObj.key, db.roles) && !actorIsSuperAdmin) {
+          return res.status(403).json({
+            success: false,
+            error: 'Seul un Super Admin peut attribuer le rôle Super Admin.',
+          });
+        }
         const demoteCheck = canDemoteSuperAdmin(userId, roleObj.key, db.users.map(sanitizeUser), db.roles);
         if (!demoteCheck.allowed) {
           return res.status(400).json({ success: false, error: demoteCheck.reason });
         }
-        target.role = roleObj.key;
-        target.role_id = roleObj.id;
+        updated.role = roleObj.key;
+        updated.role_id = roleObj.id;
       }
     }
 
     if (typeof body.name === 'string' && body.name.trim()) {
-      target.name = body.name.trim();
+      updated.name = body.name.trim();
     }
     if (typeof body.employee_id === 'string') {
-      target.employee_id = body.employee_id.trim();
+      const nextEmployeeId = body.employee_id.trim();
+      if (userId === auth.user.id && nextEmployeeId !== (target.employee_id || '')) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vous ne pouvez pas modifier votre propre identifiant employé.',
+        });
+      }
+      updated.employee_id = nextEmployeeId;
     }
     if (typeof body.active === 'boolean') {
-      target.active = body.active;
+      updated.active = body.active;
       if (!body.active) {
-        revokeUserSessions(userId);
+        shouldRevokeSessions = true;
       }
     }
     if (typeof body.failed_attempts === 'number' && body.failed_attempts >= 0) {
-      target.failed_attempts = Math.floor(body.failed_attempts);
+      const nextAttempts = Math.floor(body.failed_attempts);
+      if (userId === auth.user.id && nextAttempts !== target.failed_attempts) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vous ne pouvez pas modifier vos propres paramètres de verrouillage.',
+        });
+      }
+      updated.failed_attempts = nextAttempts;
     }
     if (body.locked_until === null || typeof body.locked_until === 'string') {
-      target.locked_until = body.locked_until;
+      if (userId === auth.user.id && body.locked_until !== (target.locked_until ?? null)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vous ne pouvez pas modifier vos propres paramètres de verrouillage.',
+        });
+      }
+      updated.locked_until = body.locked_until;
     }
     if (typeof body.must_change_password === 'boolean') {
-      target.must_change_password = body.must_change_password;
+      if (userId === auth.user.id && body.must_change_password !== Boolean(target.must_change_password)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vous ne pouvez pas modifier cette exigence de mot de passe sur votre propre compte.',
+        });
+      }
+      updated.must_change_password = body.must_change_password;
     }
     if (typeof body.password === 'string' && body.password.length > 0) {
       if (body.password.length < MIN_PASSWORD_LENGTH) {
@@ -1349,24 +1936,38 @@ export async function createExpressApp() {
           error: `Le mot de passe doit contenir au moins ${MIN_PASSWORD_LENGTH} caractères.`,
         });
       }
-      target.passwordHash = hashPassword(body.password);
-      target.failed_attempts = 0;
-      target.locked_until = null;
+      updated.passwordHash = hashPassword(body.password);
+      updated.failed_attempts = 0;
+      updated.locked_until = null;
       if (userId !== auth.user.id) {
-        revokeUserSessions(userId);
+        shouldRevokeSessions = true;
       }
     }
 
-    persistDb();
-    res.json({ success: true, data: sanitizeUser(target) });
+    db.users[userIndex] = updated;
+    const saved = await persistOrRespondError(res, () => {
+      db.users[userIndex] = target;
+    });
+    if (!saved) return;
+    if (shouldRevokeSessions) {
+      revokeUserSessions(userId);
+    }
+    res.json({ success: true, data: sanitizeUser(updated) });
   });
 
-  app.post('/api/users/:id/reset-password', enforcePermission('manage_users'), (req, res) => {
+  app.post('/api/users/:id/reset-password', enforcePermission('manage_users'), async (req, res) => {
     const userId = req.params.id;
     const auth = (req as AuthenticatedRequest).auth!;
-    const target = db.users.find((u) => u.id === userId);
-    if (!target) {
+    const targetIdx = db.users.findIndex((u) => u.id === userId);
+    if (targetIdx === -1) {
       return res.status(404).json({ success: false, error: 'Utilisateur introuvable.' });
+    }
+    const target = db.users[targetIdx];
+    if (isSuperAdminRole(target.role, db.roles) && !isSuperAdminRole(auth.user.role, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut réinitialiser le mot de passe d’un Super Admin.',
+      });
     }
 
     const { password } = req.body || {};
@@ -1377,30 +1978,47 @@ export async function createExpressApp() {
       });
     }
 
-    target.passwordHash = hashPassword(password);
-    target.must_change_password = true;
-    target.failed_attempts = 0;
-    target.locked_until = null;
+    const updated: StoredUser = {
+      ...target,
+      passwordHash: hashPassword(password),
+      must_change_password: true,
+      failed_attempts: 0,
+      locked_until: null,
+    };
+    db.users[targetIdx] = updated;
+    const saved = await persistOrRespondError(res, () => {
+      db.users[targetIdx] = target;
+    });
+    if (!saved) return;
     if (userId !== auth.user.id) {
       revokeUserSessions(userId);
     }
-
-    persistDb();
-    res.json({ success: true, data: sanitizeUser(target) });
+    res.json({ success: true, data: sanitizeUser(updated) });
   });
 
-  app.delete('/api/users/:id', enforcePermission('manage_users'), (req, res) => {
+  app.delete('/api/users/:id', enforcePermission('manage_users'), async (req, res) => {
     const userId = req.params.id;
     const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.users.find((u) => u.id === userId);
+    if (target && isSuperAdminRole(target.role, db.roles) && !isSuperAdminRole(auth.user.role, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut supprimer un compte Super Admin.',
+      });
+    }
 
     const check = canDeleteUser(userId, auth.user.id, db.users.map(sanitizeUser), db.roles);
     if (!check.allowed) {
       return res.status(400).json({ success: false, error: check.reason });
     }
 
-    db.users = db.users.filter((u) => u.id !== userId);
+    const prevUsers = db.users;
+    db.users = prevUsers.filter((u) => u.id !== userId);
+    const saved = await persistOrRespondError(res, () => {
+      db.users = prevUsers;
+    });
+    if (!saved) return;
     revokeUserSessions(userId);
-    persistDb();
     res.json({ success: true, message: 'Utilisateur supprimé avec succès.' });
   });
 
@@ -1409,13 +2027,20 @@ export async function createExpressApp() {
     res.json({ success: true, data: getDbRoles() });
   });
 
-  app.post('/api/roles', enforcePermission('manage_roles'), (req, res) => {
+  app.post('/api/roles', enforcePermission('manage_roles'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const { name, key, description, permissions, badgeColor } = req.body || {};
     if (typeof name !== 'string' || !name.trim() || typeof key !== 'string' || !key.trim()) {
       return res.status(400).json({ success: false, error: 'Nom et identifiant de rôle (clé) sont obligatoires.' });
     }
 
     const normKey = normalizeRoleKey(key);
+    if (normKey === 'super_admin' || normKey === 'superadmin') {
+      return res.status(403).json({ success: false, error: 'Identifiant de rôle réservé au système.' });
+    }
+    if (normKey === normalizeRoleKey(auth.user.role)) {
+      return res.status(403).json({ success: false, error: 'Vous ne pouvez pas modifier votre propre rôle.' });
+    }
     if (!normKey || db.roles.some((r) => normalizeRoleKey(r.key) === normKey)) {
       return res.status(400).json({ success: false, error: 'Un rôle avec cet identifiant existe déjà.' });
     }
@@ -1424,6 +2049,12 @@ export async function createExpressApp() {
       permissions === undefined ? (['view_dashboard'] as PermissionKey[]) : sanitizePermissions(permissions);
     if (!validPermissions) {
       return res.status(400).json({ success: false, error: 'Liste de permissions invalide.' });
+    }
+    if (!canActorGrantPermissions(auth.user.role, validPermissions, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Vous ne pouvez pas attribuer des permissions que vous ne possédez pas.',
+      });
     }
 
     const newRole: Role = {
@@ -1441,11 +2072,15 @@ export async function createExpressApp() {
     };
 
     db.roles.push(newRole);
-    persistDb();
+    const saved = await persistOrRespondError(res, () => {
+      db.roles = db.roles.filter((r) => r.id !== newRole.id);
+    });
+    if (!saved) return;
     res.status(201).json({ success: true, data: newRole });
   });
 
-  app.put('/api/roles/:id', enforcePermission('manage_roles'), (req, res) => {
+  app.put('/api/roles/:id', enforcePermission('manage_roles'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const roleId = req.params.id;
     const roleIndex = db.roles.findIndex((r) => r.id === roleId);
     if (roleIndex === -1) {
@@ -1455,44 +2090,67 @@ export async function createExpressApp() {
     const target = db.roles[roleIndex];
     const { name, description, permissions, badgeColor } = req.body || {};
 
+    if (normalizeRoleKey(target.key) === 'super_admin' && permissions !== undefined) {
+      return res.status(400).json({ success: false, error: 'Les droits du rôle Super Admin sont verrouillés.' });
+    }
+    if (isCallerOwnRole(target, auth.user)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Vous ne pouvez pas modifier votre propre rôle.',
+      });
+    }
+
+    const updatedRole: Role = { ...target };
     if (permissions !== undefined) {
-      if (normalizeRoleKey(target.key) === 'super_admin') {
-        return res.status(400).json({ success: false, error: 'Les droits du rôle Super Admin sont verrouillés.' });
-      }
       const validPermissions = sanitizePermissions(permissions);
       if (!validPermissions) {
         return res.status(400).json({ success: false, error: 'Liste de permissions invalide.' });
       }
-      target.permissions = validPermissions;
+      if (!canActorGrantPermissions(auth.user.role, validPermissions, db.roles)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Vous ne pouvez pas attribuer des permissions que vous ne possédez pas.',
+        });
+      }
+      updatedRole.permissions = validPermissions;
     }
 
     if (typeof name === 'string' && name.trim()) {
-      target.name = name.trim();
+      updatedRole.name = name.trim();
     }
     if (typeof description === 'string') {
-      target.description = description.trim();
+      updatedRole.description = description.trim();
     }
     if (typeof badgeColor === 'string' && badgeColor.trim()) {
-      target.badgeColor = badgeColor.trim();
+      updatedRole.badgeColor = badgeColor.trim();
     }
 
-    persistDb();
-    res.json({ success: true, data: target });
+    db.roles[roleIndex] = updatedRole;
+    const saved = await persistOrRespondError(res, () => {
+      db.roles[roleIndex] = target;
+    });
+    if (!saved) return;
+    res.json({ success: true, data: updatedRole });
   });
 
-  app.delete('/api/roles/:id', enforcePermission('manage_roles'), (req, res) => {
+  app.delete('/api/roles/:id', enforcePermission('manage_roles'), async (req, res) => {
     const roleId = req.params.id;
     const check = canDeleteRole(roleId, db.users.map(sanitizeUser), db.roles);
     if (!check.allowed) {
       return res.status(400).json({ success: false, error: check.reason });
     }
 
-    db.roles = db.roles.filter((r) => r.id !== roleId);
-    persistDb();
+    const prevRoles = db.roles;
+    db.roles = prevRoles.filter((r) => r.id !== roleId);
+    const saved = await persistOrRespondError(res, () => {
+      db.roles = prevRoles;
+    });
+    if (!saved) return;
     res.json({ success: true, message: 'Rôle supprimé avec succès.' });
   });
 
-  app.put('/api/roles/:id/permissions', enforcePermission('manage_roles'), (req, res) => {
+  app.put('/api/roles/:id/permissions', enforcePermission('manage_roles'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const roleId = req.params.id;
     const validPermissions = sanitizePermissions(req.body?.permissions);
     if (!validPermissions) {
@@ -1507,23 +2165,45 @@ export async function createExpressApp() {
     if (normalizeRoleKey(db.roles[roleIndex].key) === 'super_admin') {
       return res.status(400).json({ success: false, error: 'Les droits du rôle Super Admin sont verrouillés.' });
     }
+    if (isCallerOwnRole(db.roles[roleIndex], auth.user)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Vous ne pouvez pas modifier les permissions de votre propre rôle.',
+      });
+    }
 
-    db.roles[roleIndex].permissions = validPermissions;
-    persistDb();
-    res.json({ success: true, data: db.roles[roleIndex] });
+    if (!canActorGrantPermissions(auth.user.role, validPermissions, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Vous ne pouvez pas attribuer des permissions que vous ne possédez pas.',
+      });
+    }
+
+    const prevRole = db.roles[roleIndex];
+    const updatedRole: Role = { ...prevRole, permissions: validPermissions };
+    db.roles[roleIndex] = updatedRole;
+    const saved = await persistOrRespondError(res, () => {
+      db.roles[roleIndex] = prevRole;
+    });
+    if (!saved) return;
+    res.json({ success: true, data: updatedRole });
   });
 
   // --- WORKFLOW ACTIONS (Persisted) ---
-  app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), (req, res) => {
+  app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), async (req, res) => {
     const { contractId, motif } = req.body || {};
     if (typeof contractId !== 'string' || !contractId.trim()) {
       return res.status(400).json({ success: false, error: 'Identifiant du contrat manquant.' });
     }
     const cleanId = contractId.trim();
-    const target = db.contracts.find((c) => c.id === cleanId || c.numero_contrat === cleanId);
-    if (target) {
-      target.statut = 'résilié';
-      persistDb();
+    const targetIdx = db.contracts.findIndex((c) => c.id === cleanId || c.numero_contrat === cleanId);
+    if (targetIdx >= 0) {
+      const prev = db.contracts[targetIdx];
+      db.contracts[targetIdx] = { ...prev, statut: 'résilié' };
+      const saved = await persistOrRespondError(res, () => {
+        db.contracts[targetIdx] = prev;
+      });
+      if (!saved) return;
     }
 
     res.json({
@@ -1533,16 +2213,23 @@ export async function createExpressApp() {
     });
   });
 
-  app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), (req, res) => {
+  app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), async (req, res) => {
     const { invoiceId, extraId, motif } = req.body || {};
     if (typeof invoiceId !== 'string' || !invoiceId.trim()) {
       return res.status(400).json({ success: false, error: 'Identifiant de facture manquant.' });
     }
     const cleanInvId = invoiceId.trim();
-    const target = db.invoices.find((i) => i.id === cleanInvId || i.numero === cleanInvId);
-    if (target && Array.isArray(target.items) && typeof extraId === 'string' && extraId.trim()) {
-      target.items = target.items.filter((item) => item.id !== extraId.trim());
-      persistDb();
+    const targetIdx = db.invoices.findIndex((i) => i.id === cleanInvId || i.numero === cleanInvId);
+    if (targetIdx >= 0 && Array.isArray(db.invoices[targetIdx].items) && typeof extraId === 'string' && extraId.trim()) {
+      const prev = db.invoices[targetIdx];
+      db.invoices[targetIdx] = {
+        ...prev,
+        items: prev.items!.filter((item) => item.id !== extraId.trim()),
+      };
+      const saved = await persistOrRespondError(res, () => {
+        db.invoices[targetIdx] = prev;
+      });
+      if (!saved) return;
     }
 
     res.json({
@@ -1615,7 +2302,7 @@ async function startServer() {
 // Only start when executed directly
 if (process.argv[1] && process.argv[1].endsWith('server.ts')) {
   startServer().catch((err) => {
-    console.error('Failed to start server:', err);
+    console.error(`[DEVNAPP Server] Failed to start server: ${sanitizeServerErrorName(err)}`);
     process.exit(1);
   });
 }

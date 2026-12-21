@@ -86,9 +86,8 @@ export interface PersistedDatabase extends ErpBusinessState {
   adminBootstrapped: boolean;
 }
 
-export const COLLECTION_WRITE_PERMISSIONS: Record<keyof ErpBusinessState, PermissionKey> = {
+export const COLLECTION_WRITE_PERMISSIONS: Record<keyof Omit<ErpBusinessState, 'auditLogs'>, PermissionKey> = {
   settings: 'manage_settings',
-  auditLogs: 'view_dashboard',
   employees: 'manage_employees',
   employeeHistory: 'manage_employees',
   payrolls: 'manage_payroll',
@@ -185,7 +184,10 @@ export function loadDatabaseFromDisk(
       return merged;
     }
   } catch (err) {
-    console.warn('[DEVNAPP Store] Could not read persisted store, starting from seed:', (err as Error).message);
+    const errName = err instanceof Error ? err.name : 'StoreReadError';
+    const rawCode = err instanceof Error ? (err as { code?: unknown }).code : undefined;
+    const errCode = typeof rawCode === 'string' && rawCode ? ` (${rawCode})` : '';
+    console.warn(`[DEVNAPP Store] Could not read persisted store, starting from seed: ${errName}${errCode}`);
   }
 
   const seeded = createSeedDatabase(adminPasswordHash);
