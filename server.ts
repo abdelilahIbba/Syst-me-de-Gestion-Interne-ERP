@@ -18,7 +18,8 @@ import {
   normalizeRoleKey,
 } from './src/utils/rbac.ts';
 import { canDeleteClientSafely } from './src/utils/clientDelete.ts';
-import { Role, User, PermissionKey, Client } from './src/types/index.ts';
+import { sanitizeForSheet } from './src/utils/calculations.ts';
+import { AccessRequest, AuditLogEntry, Role, User, PermissionKey, Client } from './src/types/index.ts';
 import {
   COLLECTION_WRITE_PERMISSIONS,
   ErpBusinessState,
@@ -60,8 +61,10 @@ import {
   mergeCollectionRowsById,
 } from './server/security.ts';
 import {
+  MAX_ACCESS_REQUESTS,
   isValidBadgeColor,
   stripDangerousKeys,
+  validateAccessRequestFields,
   validateAttendanceFields,
   validateClientFields,
   validateContractFields,
@@ -223,7 +226,7 @@ function revokeUserSessions(userId: string) {
 }
 
 function sanitizeUser(user: StoredUser): User {
-  const { passwordHash: _passwordHash, ...safeUser } = user;
+  const { passwordHash: _passwordHash, firebase_uid: _firebaseUid, ...safeUser } = user;
   return { ...safeUser };
 }
 
@@ -471,6 +474,46 @@ export const enforcePermission = (...requiredPermissions: PermissionKey[]) => {
     });
   };
 };
+
+/**
+ * Restrict access strictly to admin or super_admin roles.
+ */
+const requireAdminLevel = (req: Request, res: Response, next: NextFunction) => {
+  requireAuth(req, res, () => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (!isAdminLevelRole(auth.user.role, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Accès refusé : réservé aux administrateurs et Super Admin.',
+      });
+    }
+    next();
+  });
+};
+
+function appendServerAudit(
+  actor: { id: string; name: string },
+  action: AuditLogEntry['action'],
+  table: string,
+  recordId: string,
+  ancien: Record<string, unknown> | null,
+  nouveau: Record<string, unknown> | null,
+  ip: string
+) {
+  const entry: AuditLogEntry = {
+    id: generateNextId('LOG'),
+    horodatage: new Date().toISOString().replace('T', ' ').slice(0, 19),
+    user_id: actor.id,
+    user_name: actor.name,
+    action,
+    table,
+    enregistrement_id: recordId,
+    ancien,
+    nouveau,
+    ip: ip || 'server',
+  };
+  db.auditLogs = [entry, ...db.auditLogs].slice(0, PAYLOAD_LIMIT_CONFIG.maxAuditLogsStored);
+}
 
 function sanitizePermissions(input: unknown): PermissionKey[] | null {
   if (!Array.isArray(input)) return null;
@@ -894,38 +937,135 @@ export async function createExpressApp() {
         return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
       }
 
-      const user = usePostgres
-        ? await linkExistingFirebaseUser(decoded.uid, decoded.email)
-        : db.users.find((u) => u.email.toLowerCase() === decoded.email!.toLowerCase()) || null;
+      const normalizedEmail = decoded.email.trim().toLowerCase();
+      const linkedUser = usePostgres
+        ? await linkExistingFirebaseUser(decoded.uid, normalizedEmail)
+        : db.users.find((u) => u.firebase_uid === decoded.uid || u.email.toLowerCase() === normalizedEmail) || null;
 
-      if (!user || !user.active) {
+      if (linkedUser) {
+        if (!linkedUser.active) {
+          return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
+        }
+
+        const existingIdx = db.users.findIndex((u) => u.id === linkedUser.id);
+        const prevUser = existingIdx >= 0 ? { ...db.users[existingIdx] } : null;
+        const updatedUser: StoredUser = {
+          ...linkedUser,
+          firebase_uid: linkedUser.firebase_uid || decoded.uid,
+          last_login: new Date().toISOString().replace('T', ' ').slice(0, 16),
+        };
+        if (existingIdx >= 0) db.users[existingIdx] = updatedUser;
+        else db.users.push(updatedUser);
+
+        const saved = await persistOrRespondError(res, () => {
+          if (existingIdx >= 0 && prevUser) db.users[existingIdx] = prevUser;
+          else db.users = db.users.filter((u) => u.id !== updatedUser.id);
+        });
+        if (!saved) return;
+
+        const { token, expiresAt } = issueSessionToken(linkedUser.id);
+        const userRole = findRole(linkedUser.role_id || linkedUser.role, db.roles);
+        return res.json({
+          success: true,
+          token,
+          expiresAt,
+          user: sanitizeUser(linkedUser),
+          role: userRole,
+          permissions: userRole ? userRole.permissions : [],
+        });
+      }
+
+      // Check if email exists in db.users as a suspended/inactive account (keep uniform 401)
+      const inactiveMatch = db.users.find((u) => u.email.toLowerCase() === normalizedEmail);
+      if (inactiveMatch && !inactiveMatch.active) {
         return res.status(401).json({ success: false, error: GENERIC_LOGIN_ERROR });
       }
 
-      const existingIdx = db.users.findIndex((u) => u.id === user.id);
-      const prevUser = existingIdx >= 0 ? { ...db.users[existingIdx] } : null;
-      const updatedUser: StoredUser = {
-        ...user,
-        last_login: new Date().toISOString().replace('T', ' ').slice(0, 16),
-      };
-      if (existingIdx >= 0) db.users[existingIdx] = updatedUser;
-      else db.users.push(updatedUser);
+      // Unknown verified Google user -> keep strictly out of the ERP and place on Admin/Super Admin waitlist
+      if (!Array.isArray(db.accessRequests)) db.accessRequests = [];
+      const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const displayName = (
+        typeof decoded.name === 'string' && decoded.name.trim()
+          ? decoded.name.trim()
+          : normalizedEmail.split('@')[0]
+      ).slice(0, 120);
 
+      const existingReqIdx = db.accessRequests.findIndex(
+        (r) => r.firebase_uid === decoded.uid || r.email.toLowerCase() === normalizedEmail
+      );
+
+      if (existingReqIdx >= 0) {
+        const prevReq = { ...db.accessRequests[existingReqIdx] };
+        const prevAuditLogs = db.auditLogs;
+        const nextStatus = prevReq.status === 'rejected' ? 'rejected' : 'pending';
+        db.accessRequests[existingReqIdx] = {
+          ...prevReq,
+          firebase_uid: decoded.uid,
+          email: normalizedEmail,
+          name: prevReq.name || displayName,
+          status: nextStatus,
+          attempt_count: (Number(prevReq.attempt_count) || 1) + 1,
+          last_attempt_at: nowIso,
+        };
+        const saved = await persistOrRespondError(res, () => {
+          db.accessRequests[existingReqIdx] = prevReq;
+          db.auditLogs = prevAuditLogs;
+        });
+        if (!saved) return;
+
+        if (nextStatus === 'rejected') {
+          return res.status(403).json({
+            success: false,
+            status: 'waitlist_rejected',
+            error: 'Votre demande d’accès Google a été refusée par un administrateur.',
+          });
+        }
+        return res.status(403).json({
+          success: false,
+          status: 'waitlist_pending',
+          error: 'Votre compte est en liste d’attente. Un Admin ou Super Admin doit confirmer votre accès.',
+        });
+      }
+
+      if (db.accessRequests.length >= MAX_ACCESS_REQUESTS) {
+        return res.status(429).json({
+          success: false,
+          error: 'La liste d’attente est temporairement pleine. Contactez un administrateur.',
+        });
+      }
+
+      const newRequest: AccessRequest = {
+        id: generateNextId('REQ'),
+        firebase_uid: decoded.uid,
+        email: normalizedEmail,
+        name: displayName,
+        status: 'pending',
+        notes: '',
+        attempt_count: 1,
+        requested_at: nowIso,
+        last_attempt_at: nowIso,
+      };
+      const prevAuditLogs = db.auditLogs;
+      db.accessRequests = [newRequest, ...db.accessRequests];
+      appendServerAudit(
+        { id: newRequest.id, name: displayName },
+        'créer',
+        'AccessRequests',
+        newRequest.id,
+        null,
+        { email: newRequest.email, name: newRequest.name, status: 'pending', provider: 'google' },
+        req.ip || 'server'
+      );
       const saved = await persistOrRespondError(res, () => {
-        if (existingIdx >= 0 && prevUser) db.users[existingIdx] = prevUser;
-        else db.users = db.users.filter((u) => u.id !== updatedUser.id);
+        db.accessRequests = db.accessRequests.filter((r) => r.id !== newRequest.id);
+        db.auditLogs = prevAuditLogs;
       });
       if (!saved) return;
 
-      const { token, expiresAt } = issueSessionToken(user.id);
-      const userRole = findRole(user.role_id || user.role, db.roles);
-      return res.json({
-        success: true,
-        token,
-        expiresAt,
-        user: sanitizeUser(user),
-        role: userRole,
-        permissions: userRole ? userRole.permissions : [],
+      return res.status(403).json({
+        success: false,
+        status: 'waitlist_pending',
+        error: 'Votre demande d’accès a été ajoutée à la liste d’attente. Un Admin ou Super Admin doit confirmer votre compte.',
       });
     } catch (error) {
       const code = (error as { code?: string; message?: string })?.code || 'verify_failed';
@@ -1499,38 +1639,210 @@ export async function createExpressApp() {
       res.json({ success: true, data: scrubbed });
     }
   );
+  const generateNextEmployeeMatricule = (): string => {
+    let maxNum = 0;
+    for (const e of db.employees) {
+      const m = /^MAT-(\d+)$/i.exec((e.matricule || '').trim());
+      if (m) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxNum) maxNum = n;
+      }
+    }
+    let next = maxNum + 1;
+    let candidate = `MAT-${String(next).padStart(3, '0')}`;
+    const taken = new Set(db.employees.map((e) => (e.matricule || '').trim().toUpperCase()));
+    while (taken.has(candidate.toUpperCase())) {
+      next += 1;
+      candidate = `MAT-${String(next).padStart(3, '0')}`;
+    }
+    return candidate;
+  };
+
   app.post('/api/employees', enforcePermission('manage_employees'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
-    if (!body.nom || !body.prenom) {
+    const nom = typeof body.nom === 'string' ? body.nom.trim() : '';
+    const prenom = typeof body.prenom === 'string' ? body.prenom.trim() : '';
+    if (!nom || !prenom) {
       return res.status(400).json({ success: false, error: 'Nom et prénom sont obligatoires.' });
     }
-    const validCheck = validateEmployeeFields(body);
+    const normalizedBody: Record<string, unknown> = {
+      ...body,
+      nom: sanitizeForSheet(nom),
+      prenom: sanitizeForSheet(prenom),
+      email: typeof body.email === 'string' ? body.email.trim().toLowerCase() : '',
+      telephone: typeof body.telephone === 'string' ? body.telephone.trim() : '',
+    };
+    const validCheck = validateEmployeeFields(normalizedBody);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
     if (requestedId && db.employees.some((e) => e.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un employé avec cet identifiant existe déjà.' });
     }
-    const employee = { ...(body as any), id: requestedId || generateNextId('EMP', db.employees.map((e) => e.id)) };
+    const requestedMatricule = typeof body.matricule === 'string' ? body.matricule.trim() : '';
+    const finalMatricule =
+      requestedMatricule && !db.employees.some((e) => (e.matricule || '').trim().toUpperCase() === requestedMatricule.toUpperCase())
+        ? requestedMatricule
+        : generateNextEmployeeMatricule();
+    const today = new Date().toISOString().split('T')[0];
+    const employee = {
+      ...(normalizedBody as any),
+      id: requestedId || generateNextId('EMP'),
+      matricule: finalMatricule,
+      statut: normalizedBody.statut || 'actif',
+      type_contrat: normalizedBody.type_contrat || 'CDI',
+      mode_paiement: normalizedBody.mode_paiement || 'virement',
+      salaire_brut_base: Number(normalizedBody.salaire_brut_base) || 0,
+      salaire_net_base: Number(normalizedBody.salaire_net_base) || 0,
+      hourly_cost: Number(normalizedBody.hourly_cost) || 0,
+      date_embauche: (normalizedBody.date_embauche as string) || today,
+      created_at: today,
+    };
+    const prevAuditLogs = db.auditLogs;
     db.employees.push(employee);
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Employees',
+      employee.id,
+      null,
+      { id: employee.id, matricule: employee.matricule, nom: employee.nom, prenom: employee.prenom, poste: employee.poste },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
       db.employees = db.employees.filter((e) => e.id !== employee.id);
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
     res.status(201).json({ success: true, data: employee });
   });
+
   app.put('/api/employees/:id', enforcePermission('manage_employees'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.employees.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Employé introuvable.' });
-    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const rawBody = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const motif = typeof rawBody.motif === 'string' ? rawBody.motif.trim().slice(0, 500) : '';
+    const { motif: _motif, id: _id, created_at: _createdAt, ...body } = rawBody;
+    if (typeof body.nom === 'string') body.nom = sanitizeForSheet(body.nom.trim());
+    if (typeof body.prenom === 'string') body.prenom = sanitizeForSheet(body.prenom.trim());
+    if (typeof body.email === 'string') body.email = body.email.trim().toLowerCase();
+    if (typeof body.telephone === 'string') body.telephone = body.telephone.trim();
     const validCheck = validateEmployeeFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+
     const prev = db.employees[idx];
-    db.employees[idx] = { ...prev, ...(body as any), id: prev.id };
+    const updated = { ...prev, ...(body as any), id: prev.id, created_at: prev.created_at };
+    if (body.matricule && typeof body.matricule === 'string') {
+      const matUpper = body.matricule.trim().toUpperCase();
+      const matClash = db.employees.some((e, i) => i !== idx && (e.matricule || '').trim().toUpperCase() === matUpper);
+      if (matClash) {
+        return res.status(409).json({ success: false, error: 'Ce matricule est déjà utilisé par un autre employé.' });
+      }
+      updated.matricule = body.matricule.trim();
+    }
+
+    const today = new Date().toISOString().split('T')[0];
+    let historyEntry: (typeof db.employeeHistory)[number] | null = null;
+    if (
+      (body.salaire_brut_base !== undefined && Number(body.salaire_brut_base) !== prev.salaire_brut_base) ||
+      (body.poste !== undefined && body.poste !== prev.poste) ||
+      (body.type_contrat !== undefined && body.type_contrat !== prev.type_contrat) ||
+      (body.statut !== undefined && body.statut !== prev.statut)
+    ) {
+      const histType: 'salaire' | 'changement poste' | 'contrat' =
+        body.salaire_brut_base !== undefined && Number(body.salaire_brut_base) !== prev.salaire_brut_base
+          ? 'salaire'
+          : body.poste !== undefined && body.poste !== prev.poste
+          ? 'changement poste'
+          : 'contrat';
+      const oldVal =
+        histType === 'salaire'
+          ? `${prev.salaire_brut_base} DH`
+          : histType === 'changement poste'
+          ? prev.poste
+          : body.statut !== undefined && body.statut !== prev.statut
+          ? prev.statut
+          : prev.type_contrat;
+      const newVal =
+        histType === 'salaire'
+          ? `${updated.salaire_brut_base} DH`
+          : histType === 'changement poste'
+          ? updated.poste
+          : body.statut !== undefined && body.statut !== prev.statut
+          ? updated.statut
+          : updated.type_contrat;
+      historyEntry = {
+        id: generateNextId('HIST'),
+        employee_id: prev.id,
+        type: histType,
+        ancienne_valeur: String(oldVal ?? ''),
+        nouvelle_valeur: String(newVal ?? ''),
+        date_effet: today,
+        motif: motif || (body.statut !== undefined && body.statut !== prev.statut ? `Changement de statut : ${updated.statut}` : 'Mise à jour RH'),
+        created_at: today,
+      };
+    }
+
+    const prevHistory = db.employeeHistory;
+    const prevAuditLogs = db.auditLogs;
+    db.employees[idx] = updated;
+    if (historyEntry) {
+      db.employeeHistory = [historyEntry, ...db.employeeHistory];
+    }
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Employees',
+      prev.id,
+      { poste: prev.poste, salaire_brut_base: prev.salaire_brut_base, statut: prev.statut },
+      { poste: updated.poste, salaire_brut_base: updated.salaire_brut_base, statut: updated.statut, motif },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
       db.employees[idx] = prev;
+      db.employeeHistory = prevHistory;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
-    res.json({ success: true, data: db.employees[idx] });
+    res.json({ success: true, data: updated, historyEntry });
+  });
+
+  app.delete('/api/employees/:id', enforcePermission('manage_employees'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.employees.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Employé introuvable.' });
+    const target = db.employees[idx];
+
+    const hasPayrolls = db.payrolls.some((p) => p.employee_id === target.id);
+    const hasLinkedUser = db.users.some((u) => u.employee_id === target.id);
+    if (hasPayrolls || hasLinkedUser) {
+      return res.status(409).json({
+        success: false,
+        error: hasPayrolls
+          ? 'Impossible de supprimer cet employé car il possède des bulletins de paie. Utilisez "Suspendre" à la place.'
+          : 'Impossible de supprimer cet employé car il est lié à un compte utilisateur actif. Utilisez "Suspendre" à la place.',
+      });
+    }
+
+    const prevEmployees = db.employees;
+    const prevAuditLogs = db.auditLogs;
+    db.employees = prevEmployees.filter((e) => e.id !== target.id);
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Employees',
+      target.id,
+      { id: target.id, matricule: target.matricule, nom: target.nom, prenom: target.prenom },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await persistOrRespondError(res, () => {
+      db.employees = prevEmployees;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+    res.json({ success: true, message: 'Employé supprimé.' });
   });
 
   // Payrolls
@@ -2665,6 +2977,329 @@ export async function createExpressApp() {
           ? motif.trim()
           : "Suppression d'extra autorisée par caissier ou administrateur",
     });
+  });
+
+  // --- GOOGLE ACCESS WAITLIST (Admin & Super Admin ONLY) ---
+  app.get('/api/access-requests', requireAdminLevel, (req, res) => {
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const rows = (db.accessRequests || [])
+      .filter((r) => !statusFilter || statusFilter === 'all' || r.status === statusFilter)
+      .slice()
+      .sort((a, b) => (b.last_attempt_at || '').localeCompare(a.last_attempt_at || ''));
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
+  });
+
+  app.get('/api/access-requests/export', requireAdminLevel, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const rows = (db.accessRequests || [])
+      .filter((r) => !statusFilter || statusFilter === 'all' || r.status === statusFilter)
+      .slice()
+      .sort((a, b) => (b.last_attempt_at || '').localeCompare(a.last_attempt_at || ''));
+
+    const csvCell = (val: unknown) => {
+      const safe = sanitizeForSheet(val === undefined || val === null ? '' : String(val));
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const header = [
+      'ID',
+      'Email',
+      'Nom',
+      'Statut',
+      'Rôle assigné',
+      'Employee ID',
+      'Tentatives',
+      'Première demande',
+      'Dernière tentative',
+      'Validé par',
+      'Date validation',
+      'Notes',
+    ].join(',');
+    const lines = rows.map((r) =>
+      [
+        r.id,
+        r.email,
+        r.name,
+        r.status,
+        r.assigned_role || '',
+        r.employee_id || '',
+        r.attempt_count,
+        r.requested_at,
+        r.last_attempt_at,
+        r.reviewed_by || '',
+        r.reviewed_at || '',
+        r.notes || '',
+      ]
+        .map(csvCell)
+        .join(',')
+    );
+
+    const prevAuditLogs = db.auditLogs;
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'valider',
+      'AccessRequests',
+      'EXPORT_CSV',
+      null,
+      { exported_count: rows.length, filter: statusFilter || 'all' },
+      req.ip || 'server'
+    );
+    const saved = await persistOrRespondError(res, () => {
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="waitlist_access_requests.csv"');
+    return res.send('\uFEFF' + [header, ...lines].join('\r\n'));
+  });
+
+  app.post('/api/access-requests/:id/approve', requireAdminLevel, userWriteLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const reqIdx = (db.accessRequests || []).findIndex((r) => r.id === req.params.id);
+    if (reqIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Demande introuvable.' });
+    }
+    const targetReq = db.accessRequests[reqIdx];
+    const body = stripDangerousKeys(
+      (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>
+    );
+    const roleKeyRaw = typeof body.role === 'string' && body.role.trim() ? body.role.trim() : 'employe';
+    const roleObj = findRole(roleKeyRaw, db.roles);
+    if (!roleObj) {
+      return res.status(400).json({ success: false, error: 'Rôle sélectionné introuvable.' });
+    }
+    if (normalizeRoleKey(roleObj.key) === 'super_admin' && !isSuperAdminRole(auth.user.role, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut valider un accès avec le rôle Super Admin.',
+      });
+    }
+    if (!canActorGrantPermissions(auth.user.role, roleObj.permissions, db.roles)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Vous ne pouvez pas attribuer un rôle disposant de permissions supérieures aux vôtres.',
+      });
+    }
+    const employeeId = typeof body.employee_id === 'string' ? body.employee_id.trim().slice(0, 80) : '';
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : targetReq.notes || '';
+    const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    const prevReq = { ...targetReq };
+    const prevUsers = db.users.map((u) => ({ ...u }));
+    const prevAuditLogs = db.auditLogs;
+
+    // Create or activate the user account linked to firebase_uid
+    const existingUserIdx = db.users.findIndex(
+      (u) => u.firebase_uid === targetReq.firebase_uid || u.email.toLowerCase() === targetReq.email.toLowerCase()
+    );
+    let resultingUser: StoredUser;
+    if (existingUserIdx >= 0) {
+      const existing = db.users[existingUserIdx];
+      if (isSuperAdminRole(existing.role, db.roles) && !isSuperAdminRole(auth.user.role, db.roles)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Seul un Super Admin peut modifier un compte Super Admin.',
+        });
+      }
+      resultingUser = {
+        ...existing,
+        firebase_uid: targetReq.firebase_uid,
+        role: roleObj.key,
+        role_id: roleObj.id,
+        employee_id: employeeId || existing.employee_id,
+        active: true,
+      };
+      db.users[existingUserIdx] = resultingUser;
+    } else {
+      resultingUser = {
+        id: generateNextId('USR'),
+        firebase_uid: targetReq.firebase_uid,
+        employee_id: employeeId,
+        email: targetReq.email.toLowerCase(),
+        name: targetReq.name,
+        role: roleObj.key,
+        role_id: roleObj.id,
+        active: true,
+        failed_attempts: 0,
+        locked_until: null,
+        must_change_password: false,
+        created_at: nowIso.slice(0, 10),
+      };
+      db.users = [resultingUser, ...db.users];
+    }
+
+    const updatedReq: AccessRequest = {
+      ...targetReq,
+      status: 'approved',
+      assigned_role: roleObj.key,
+      employee_id: employeeId,
+      notes,
+      reviewed_by: auth.user.email,
+      reviewed_at: nowIso,
+    };
+    db.accessRequests[reqIdx] = updatedReq;
+
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'valider',
+      'AccessRequests',
+      updatedReq.id,
+      { status: prevReq.status, email: prevReq.email },
+      { status: 'approved', email: updatedReq.email, assigned_role: roleObj.key, employee_id: employeeId },
+      req.ip || 'server'
+    );
+
+    const saved = await persistOrRespondError(res, () => {
+      db.accessRequests[reqIdx] = prevReq;
+      db.users = prevUsers;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+
+    return res.json({
+      success: true,
+      data: updatedReq,
+      user: sanitizeUser(resultingUser),
+    });
+  });
+
+  app.post('/api/access-requests/:id/reject', requireAdminLevel, userWriteLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const reqIdx = (db.accessRequests || []).findIndex((r) => r.id === req.params.id);
+    if (reqIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Demande introuvable.' });
+    }
+    const targetReq = db.accessRequests[reqIdx];
+    const body = stripDangerousKeys(
+      (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>
+    );
+    const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : targetReq.notes || '';
+    const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+
+    const prevReq = { ...targetReq };
+    const prevAuditLogs = db.auditLogs;
+    const updatedReq: AccessRequest = {
+      ...targetReq,
+      status: 'rejected',
+      notes,
+      reviewed_by: auth.user.email,
+      reviewed_at: nowIso,
+    };
+    db.accessRequests[reqIdx] = updatedReq;
+
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'AccessRequests',
+      updatedReq.id,
+      { status: prevReq.status, email: prevReq.email },
+      { status: 'rejected', email: updatedReq.email, notes },
+      req.ip || 'server'
+    );
+
+    const saved = await persistOrRespondError(res, () => {
+      db.accessRequests[reqIdx] = prevReq;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+
+    return res.json({ success: true, data: updatedReq });
+  });
+
+  // Edit waitlist record metadata only (never mutates db.users)
+  app.put('/api/access-requests/:id', requireAdminLevel, userWriteLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const reqIdx = (db.accessRequests || []).findIndex((r) => r.id === req.params.id);
+    if (reqIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Demande introuvable.' });
+    }
+    const body = stripDangerousKeys(
+      (req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>
+    );
+    const validCheck = validateAccessRequestFields(body);
+    if (!validCheck.valid) {
+      return res.status(400).json({ success: false, error: validCheck.error });
+    }
+    if (
+      typeof body.assigned_role === 'string' &&
+      normalizeRoleKey(body.assigned_role) === 'super_admin' &&
+      !isSuperAdminRole(auth.user.role, db.roles)
+    ) {
+      return res.status(403).json({
+        success: false,
+        error: 'Seul un Super Admin peut assigner le rôle Super Admin.',
+      });
+    }
+
+    const prevReq = { ...db.accessRequests[reqIdx] };
+    const prevAuditLogs = db.auditLogs;
+    const updatedReq: AccessRequest = {
+      ...prevReq,
+      ...(typeof body.name === 'string' && body.name.trim() ? { name: body.name.trim() } : {}),
+      ...(typeof body.notes === 'string' ? { notes: body.notes.trim() } : {}),
+      ...(typeof body.assigned_role === 'string' ? { assigned_role: body.assigned_role.trim() || undefined } : {}),
+      ...(typeof body.employee_id === 'string' ? { employee_id: body.employee_id.trim() || undefined } : {}),
+      ...(body.status === 'pending' || body.status === 'approved' || body.status === 'rejected'
+        ? { status: body.status }
+        : {}),
+    };
+    db.accessRequests[reqIdx] = updatedReq;
+
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'AccessRequests',
+      updatedReq.id,
+      { name: prevReq.name, status: prevReq.status, notes: prevReq.notes, assigned_role: prevReq.assigned_role },
+      { name: updatedReq.name, status: updatedReq.status, notes: updatedReq.notes, assigned_role: updatedReq.assigned_role },
+      req.ip || 'server'
+    );
+
+    const saved = await persistOrRespondError(res, () => {
+      db.accessRequests[reqIdx] = prevReq;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+
+    return res.json({ success: true, data: updatedReq });
+  });
+
+  // Delete waitlist record only (never deletes an approved account in db.users)
+  app.delete('/api/access-requests/:id', requireAdminLevel, userWriteLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const reqIdx = (db.accessRequests || []).findIndex((r) => r.id === req.params.id);
+    if (reqIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Demande introuvable.' });
+    }
+    const prevRequests = db.accessRequests;
+    const removed = prevRequests[reqIdx];
+    const prevAuditLogs = db.auditLogs;
+
+    db.accessRequests = prevRequests.filter((r) => r.id !== removed.id);
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'AccessRequests',
+      removed.id,
+      { email: removed.email, name: removed.name, status: removed.status },
+      null,
+      req.ip || 'server'
+    );
+
+    const saved = await persistOrRespondError(res, () => {
+      db.accessRequests = prevRequests;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+
+    return res.json({ success: true, message: 'Enregistrement supprimé de la liste d’attente.' });
   });
 
   // Return JSON 404 for unknown API routes instead of falling through to SPA HTML

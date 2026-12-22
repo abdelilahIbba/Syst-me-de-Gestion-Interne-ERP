@@ -13,6 +13,7 @@ import {
   createSeedDatabase,
 } from './store.ts';
 import {
+  AccessRequest,
   AppSettings,
   AttendanceRecord,
   AuditLogEntry,
@@ -137,6 +138,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       attRows,
       visitRows,
       auditRows,
+      accessReqRows,
     ] = await Promise.all([
       db.select().from(schema.roles),
       db.select().from(schema.users),
@@ -158,6 +160,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       db.select().from(schema.attendanceRecords),
       db.select().from(schema.siteVisits),
       db.select().from(schema.auditLogs),
+      db.select().from(schema.accessRequests),
     ]);
 
     const seed = createSeedDatabase(adminPasswordHash);
@@ -210,6 +213,9 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       auditLogs: auditRows
         .map((r) => r.payload as unknown as AuditLogEntry)
         .sort((a, b) => (b.horodatage || '').localeCompare(a.horodatage || '')),
+      accessRequests: accessReqRows
+        .map((r) => r.payload as unknown as AccessRequest)
+        .sort((a, b) => (b.last_attempt_at || '').localeCompare(a.last_attempt_at || '')),
     };
   } catch (error) {
     throw sanitizeDbError('loadDatabaseFromPostgres', error);
@@ -456,6 +462,24 @@ export async function saveDatabaseToPostgres(state: PersistedDatabase): Promise<
         tableName: l.table,
         enregistrementId: l.enregistrement_id || '',
         payload: l as unknown as Record<string, unknown>,
+      }));
+
+      await syncTable(schema.accessRequests, state.accessRequests || [], (r) => ({
+        id: r.id,
+        firebaseUid: r.firebase_uid,
+        email: r.email.toLowerCase(),
+        name: r.name,
+        status: r.status || 'pending',
+        assignedRole: r.assigned_role || null,
+        employeeId: r.employee_id || null,
+        notes: r.notes || '',
+        attemptCount: Number(r.attempt_count) || 1,
+        requestedAt: r.requested_at,
+        lastAttemptAt: r.last_attempt_at,
+        reviewedBy: r.reviewed_by || null,
+        reviewedAt: r.reviewed_at || null,
+        payload: r as unknown as Record<string, unknown>,
+        updatedAt: new Date(),
       }));
     });
   } catch (error) {

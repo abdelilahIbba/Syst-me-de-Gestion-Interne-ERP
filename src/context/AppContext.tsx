@@ -5,6 +5,8 @@
 
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import {
+  AccessRequest,
+  AccessRequestStatus,
   AppSettings,
   AttendanceRecord,
   AuditLogEntry,
@@ -70,7 +72,12 @@ import {
   upsertGroupAttendanceBatch,
 } from '../utils/attendance';
 import { canDeleteClientSafely } from '../utils/clientDelete';
-import { signInWithGoogle } from '../lib/firebase';
+import {
+  consumeGoogleRedirectResult,
+  formatFirebaseAuthError,
+  logOut as firebaseLogOut,
+  signInWithGoogle,
+} from '../lib/firebase';
 import { apiUrl } from '../lib/apiBase';
 
 interface AppContextType {
@@ -81,9 +88,38 @@ interface AppContextType {
   bootstrapAdminEmail: string;
   setupAdmin: (password: string, confirmPassword: string) => Promise<{ success: boolean; user?: User; error?: string }>;
   login: (email: string, password: string) => Promise<{ success: boolean; user?: User; error?: string }>;
-  loginWithGoogle: () => Promise<{ success: boolean; user?: User; error?: string }>;
+  loginWithGoogle: () => Promise<{
+    success: boolean;
+    redirected?: boolean;
+    user?: User;
+    error?: string;
+    status?: string;
+    code?: string;
+  }>;
+  authNotice: { tone: 'error' | 'waitlist'; message: string } | null;
+  clearAuthNotice: () => void;
   logout: () => Promise<void>;
   refreshAuthData: () => Promise<void>;
+  isRefreshing: boolean;
+  lastRefreshedAt: string | null;
+  fetchAccessRequests: (status?: string) => Promise<{ success: boolean; data?: AccessRequest[]; error?: string }>;
+  approveAccessRequest: (
+    id: string,
+    payload: { role: string; employee_id?: string; notes?: string }
+  ) => Promise<{ success: boolean; data?: AccessRequest; user?: User; error?: string }>;
+  rejectAccessRequest: (id: string, notes?: string) => Promise<{ success: boolean; data?: AccessRequest; error?: string }>;
+  updateAccessRequest: (
+    id: string,
+    updates: {
+      name?: string;
+      notes?: string;
+      assigned_role?: string;
+      employee_id?: string;
+      status?: AccessRequestStatus;
+    }
+  ) => Promise<{ success: boolean; data?: AccessRequest; error?: string }>;
+  deleteAccessRequest: (id: string) => Promise<{ success: boolean; error?: string }>;
+  exportAccessRequestsCsv: (status?: string) => Promise<{ success: boolean; csv?: string; error?: string }>;
   users: User[];
   addUser: (userData: Omit<User, 'id'>) => Promise<{ success: boolean; user?: User; error?: string }>;
   updateUser: (id: string, updates: Partial<User>) => Promise<{ success: boolean; error?: string }>;
@@ -106,9 +142,15 @@ interface AppContextType {
   employees: Employee[];
   employeeHistory: EmployeeHistory[];
   payrolls: Payroll[];
-  addEmployee: (emp: Omit<Employee, 'id'>) => Employee;
-  updateEmployee: (id: string, emp: Partial<Employee>, motif?: string) => void;
-  deactivateEmployee: (id: string) => void;
+  addEmployee: (emp: Omit<Employee, 'id'>) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
+  updateEmployee: (
+    id: string,
+    emp: Partial<Employee>,
+    motif?: string
+  ) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
+  deactivateEmployee: (id: string) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
+  reactivateEmployee: (id: string) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
+  deleteEmployee: (id: string) => Promise<{ success: boolean; error?: string }>;
   generateMonthlyPayroll: (monthStr: string) => { created: number; updated: number; preserved: number };
   updatePayroll: (
     payrollId: string,
@@ -218,7 +260,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [lastSheetsSync, setLastSheetsSync] = useState<string>('Aujourd\'hui à ' + new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }));
   const [offlineQueueCount, setOfflineQueueCount] = useState<number>(0);
   const [isHydrated, setIsHydrated] = useState<boolean>(false);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<{ tone: 'error' | 'waitlist'; message: string } | null>(null);
   const skipNextSyncRef = useRef<boolean>(true);
+  const refreshInFlightRef = useRef<boolean>(false);
+  const lastRefreshTimeRef = useRef<number>(0);
+  const pendingSyncWriteRef = useRef<boolean>(false);
 
   // Counters for atomic sequential numbering (Section 4.18)
   const [counters, setCounters] = useState({
@@ -329,15 +377,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
+    pendingSyncWriteRef.current = true;
     const timer = window.setTimeout(async () => {
       const payload: Record<string, unknown> = {};
       const can = (perm: PermissionKey) => hasPermission(currentUser.role, perm, roles);
 
       if (can('manage_settings')) payload.settings = settings;
-      if (can('manage_employees')) {
-        payload.employees = employees;
-        payload.employeeHistory = employeeHistory;
-      }
+      // Note: employees & employeeHistory persist directly via /api/employees REST endpoints
       if (can('manage_payroll')) payload.payrolls = payrolls;
       if (can('manage_clients')) payload.clients = clients;
       if (can('manage_projects')) payload.projects = projects;
@@ -356,7 +402,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (can('manage_team_reports')) payload.attendanceRecords = attendanceRecords;
       if (can('manage_site_visits')) payload.siteVisits = siteVisits;
 
-      if (Object.keys(payload).length === 0) return;
+      if (Object.keys(payload).length === 0) {
+        pendingSyncWriteRef.current = false;
+        return;
+      }
       try {
         await apiRequest('/api/erp/sync', {
           method: 'PUT',
@@ -364,10 +413,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
       } catch {
         // Keep UI responsive; manual sync surfaces connectivity issues
+      } finally {
+        pendingSyncWriteRef.current = false;
       }
     }, 350);
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      pendingSyncWriteRef.current = false;
+    };
   }, [
     isAuthenticated,
     isHydrated,
@@ -375,9 +429,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentUser.role,
     roles,
     settings,
-    auditLogs,
-    employees,
-    employeeHistory,
     payrolls,
     clients,
     projects,
@@ -393,10 +444,46 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     counters,
   ]);
 
-  // Check bootstrap status on mount (never auto-logs into an admin account)
+  const clearAuthNotice = () => setAuthNotice(null);
+
+  const exchangeFirebaseIdToken = async (
+    idToken: string
+  ): Promise<{ success: boolean; user?: User; error?: string; status?: string }> => {
+    const res = await apiRequest<{ token?: string; user?: User; status?: string }>(
+      '/api/auth/firebase',
+      {
+        method: 'POST',
+        body: JSON.stringify({ idToken }),
+      },
+      null
+    );
+    if (!res.ok || !res.data.success || !res.data.token || !res.data.user) {
+      // Clear Firebase client session so next Google attempt prompts account selection cleanly
+      try {
+        await firebaseLogOut();
+      } catch {
+        // ignore signOut failure
+      }
+      const status = res.data.status;
+      const error = res.data.error || 'Authentification Google refusée.';
+      return { success: false, status, error };
+    }
+    const token = res.data.token;
+    const authedUser = res.data.user;
+    setAuthNotice(null);
+    setSessionToken(token);
+    setCurrentUser(authedUser);
+    setIsAuthenticated(true);
+    setNeedsAdminSetup(false);
+    await loadAuthorizedData(token, authedUser.role, roles);
+    logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, provider: 'google' });
+    return { success: true, user: authedUser };
+  };
+
+  // Check bootstrap status and complete any pending Google redirect sign-in on mount
   useEffect(() => {
     let active = true;
-    const checkBootstrap = async () => {
+    const checkBootstrapAndRedirect = async () => {
       try {
         const res = await fetch(apiUrl('/api/auth/bootstrap-status'));
         if (res.ok) {
@@ -408,11 +495,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       } catch {
         // Keep login screen ready if offline
+      }
+
+      try {
+        const redirectCred = await consumeGoogleRedirectResult();
+        if (active && redirectCred?.user) {
+          const idToken = await redirectCred.user.getIdToken();
+          const result = await exchangeFirebaseIdToken(idToken);
+          if (active && !result.success) {
+            setAuthNotice({
+              tone: result.status === 'waitlist_pending' ? 'waitlist' : 'error',
+              message: result.error || 'Authentification Google refusée.',
+            });
+          }
+        }
+      } catch (err) {
+        if (active) {
+          setAuthNotice({
+            tone: 'error',
+            message: formatFirebaseAuthError(err),
+          });
+        }
       } finally {
         if (active) setAuthReady(true);
       }
     };
-    checkBootstrap();
+    void checkBootstrapAndRedirect();
     return () => {
       active = false;
     };
@@ -420,8 +528,51 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshAuthData = async () => {
     if (!sessionToken || !isAuthenticated) return;
-    await loadAuthorizedData(sessionToken, currentUser.role, roles);
+    if (refreshInFlightRef.current) return;
+    refreshInFlightRef.current = true;
+    setIsRefreshing(true);
+    try {
+      await loadAuthorizedData(sessionToken, currentUser.role, roles);
+      lastRefreshTimeRef.current = Date.now();
+      setLastRefreshedAt(new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+    } catch {
+      // Keep current screen usable if phone briefly loses network
+    } finally {
+      refreshInFlightRef.current = false;
+      setIsRefreshing(false);
+    }
   };
+
+  // Automatic background refresh on mobile/desktop (visibility change, focus, online, and periodic poll)
+  useEffect(() => {
+    if (!isAuthenticated || !isHydrated || !sessionToken) return;
+
+    const triggerSafeRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (pendingSyncWriteRef.current) return;
+      if (Date.now() - lastRefreshTimeRef.current < 2000) return;
+      void refreshAuthData();
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') triggerSafeRefresh();
+    };
+    const handleFocus = () => triggerSafeRefresh();
+    const handleOnline = () => triggerSafeRefresh();
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+    const intervalId = window.setInterval(triggerSafeRefresh, 20000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      window.clearInterval(intervalId);
+    };
+  }, [isAuthenticated, isHydrated, sessionToken, currentUser.role, roles]);
 
   // --- RBAC & ROLE CHECKING ---
   const hasUserPermission = (permission: PermissionKey): boolean => {
@@ -479,29 +630,146 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, user: authedUser };
   };
 
-  // Authenticate with Google via Firebase Auth and verify ID token server-side
-  const loginWithGoogle = async (): Promise<{ success: boolean; user?: User; error?: string }> => {
+  // Authenticate with Google via Firebase Auth (popup with automatic redirect fallback) and verify ID token server-side
+  const loginWithGoogle = async (): Promise<{
+    success: boolean;
+    redirected?: boolean;
+    user?: User;
+    error?: string;
+    status?: string;
+    code?: string;
+  }> => {
     try {
-      const cred = await signInWithGoogle();
-      const idToken = await cred.user.getIdToken();
-      const res = await apiRequest<{ token?: string; user?: User }>('/api/auth/firebase', {
-        method: 'POST',
-        body: JSON.stringify({ idToken }),
-      }, null);
-      if (!res.ok || !res.data.success || !res.data.token || !res.data.user) {
-        return { success: false, error: res.data.error || 'Authentification Google refusée.' };
+      const outcome = await signInWithGoogle();
+      if (outcome.mode === 'redirect') {
+        return { success: false, redirected: true };
       }
-      const token = res.data.token;
-      const authedUser = res.data.user;
-      setSessionToken(token);
-      setCurrentUser(authedUser);
-      setIsAuthenticated(true);
-      setNeedsAdminSetup(false);
-      await loadAuthorizedData(token, authedUser.role, roles);
-      logAction('connexion', 'Users', authedUser.id, null, { role: authedUser.role, provider: 'google' });
-      return { success: true, user: authedUser };
+      const idToken = await outcome.credential.user.getIdToken();
+      return await exchangeFirebaseIdToken(idToken);
     } catch (err) {
-      return { success: false, error: (err as Error)?.message || 'Connexion Google annulée ou indisponible.' };
+      const code = (err as { code?: string })?.code;
+      return { success: false, code, error: formatFirebaseAuthError(err) };
+    }
+  };
+
+  // --- GOOGLE WAITLIST (Admin & Super Admin ONLY, strictly enforced server-side) ---
+  const fetchAccessRequests = async (
+    status?: string
+  ): Promise<{ success: boolean; data?: AccessRequest[]; error?: string }> => {
+    const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+    const res = await apiRequest<{ data?: AccessRequest[] }>(`/api/access-requests${query}`, { method: 'GET' });
+    if (!res.ok || !res.data.success || !Array.isArray(res.data.data)) {
+      return { success: false, error: res.data.error || 'Impossible de charger la liste d’attente.' };
+    }
+    return { success: true, data: res.data.data };
+  };
+
+  const approveAccessRequest = async (
+    id: string,
+    payload: { role: string; employee_id?: string; notes?: string }
+  ): Promise<{ success: boolean; data?: AccessRequest; user?: User; error?: string }> => {
+    const res = await apiRequest<{ data?: AccessRequest; user?: User }>(
+      `/api/access-requests/${encodeURIComponent(id)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de valider cette demande.' };
+    }
+    if (res.data.user) {
+      const approvedUser = res.data.user;
+      setUsers((prev) => {
+        const exists = prev.some((u) => u.id === approvedUser.id);
+        return exists ? prev.map((u) => (u.id === approvedUser.id ? approvedUser : u)) : [approvedUser, ...prev];
+      });
+    }
+    return { success: true, data: res.data.data, user: res.data.user };
+  };
+
+  const rejectAccessRequest = async (
+    id: string,
+    notes?: string
+  ): Promise<{ success: boolean; data?: AccessRequest; error?: string }> => {
+    const res = await apiRequest<{ data?: AccessRequest }>(
+      `/api/access-requests/${encodeURIComponent(id)}/reject`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ notes: notes || '' }),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de refuser cette demande.' };
+    }
+    return { success: true, data: res.data.data };
+  };
+
+  const updateAccessRequest = async (
+    id: string,
+    updates: {
+      name?: string;
+      notes?: string;
+      assigned_role?: string;
+      employee_id?: string;
+      status?: AccessRequestStatus;
+    }
+  ): Promise<{ success: boolean; data?: AccessRequest; error?: string }> => {
+    const res = await apiRequest<{ data?: AccessRequest }>(
+      `/api/access-requests/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier cet enregistrement.' };
+    }
+    return { success: true, data: res.data.data };
+  };
+
+  const deleteAccessRequest = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/access-requests/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer cet enregistrement.' };
+    }
+    return { success: true };
+  };
+
+  const exportAccessRequestsCsv = async (
+    status?: string
+  ): Promise<{ success: boolean; csv?: string; error?: string }> => {
+    if (!sessionToken) {
+      return { success: false, error: 'Session expirée.' };
+    }
+    try {
+      const query = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+      const response = await fetch(apiUrl(`/api/access-requests/export${query}`), {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      });
+      if (response.status === 401) {
+        setSessionToken(null);
+        setIsAuthenticated(false);
+        setUsers([]);
+        return { success: false, error: 'Session expirée.' };
+      }
+      if (!response.ok) {
+        let errMsg = 'Impossible d’exporter la liste d’attente.';
+        try {
+          const errJson = await response.json();
+          if (errJson?.error) errMsg = errJson.error;
+        } catch {
+          // ignore non-json error body
+        }
+        return { success: false, error: errMsg };
+      }
+      const csv = await response.text();
+      return { success: true, csv };
+    } catch {
+      return { success: false, error: 'Erreur réseau lors de l’export CSV.' };
     }
   };
 
@@ -739,67 +1007,76 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logAction('modifier', 'Settings', 'GLOBAL', old, newSettings);
   };
 
-  // Employees & Payroll
-  const addEmployee = (empData: Omit<Employee, 'id'>) => {
-    const newId = `EMP-00${employees.length + 1}`;
-    const newEmp: Employee = {
-      ...empData,
-      id: newId,
-      nom: sanitizeForSheet(empData.nom),
-      prenom: sanitizeForSheet(empData.prenom),
-      created_at: new Date().toISOString().split('T')[0],
-    };
-    setEmployees((prev) => [...prev, newEmp]);
-    logAction('créer', 'Employees', newId, null, newEmp);
-    return newEmp;
-  };
-
-  const updateEmployee = (id: string, empUpdates: Partial<Employee>, motif?: string) => {
-    const target = employees.find((e) => e.id === id);
-    if (!target) return;
-
-    // Check if salary or position changed -> Automatic history entry (RH-3)
-    if (
-      (empUpdates.salaire_brut_base && empUpdates.salaire_brut_base !== target.salaire_brut_base) ||
-      (empUpdates.poste && empUpdates.poste !== target.poste) ||
-      (empUpdates.type_contrat && empUpdates.type_contrat !== target.type_contrat)
-    ) {
-      const histType = empUpdates.salaire_brut_base && empUpdates.salaire_brut_base !== target.salaire_brut_base
-        ? 'salaire'
-        : empUpdates.poste && empUpdates.poste !== target.poste
-        ? 'changement poste'
-        : 'contrat';
-
-      const oldVal = histType === 'salaire' ? `${target.salaire_brut_base} DH` : histType === 'changement poste' ? target.poste : target.type_contrat;
-      const newVal = histType === 'salaire' ? `${empUpdates.salaire_brut_base} DH` : histType === 'changement poste' ? empUpdates.poste! : empUpdates.type_contrat!;
-
-      const historyEntry: EmployeeHistory = {
-        id: `HIST-${Date.now().toString().slice(-5)}`,
-        employee_id: id,
-        type: histType,
-        ancienne_valeur: oldVal,
-        nouvelle_valeur: newVal,
-        date_effet: new Date().toISOString().split('T')[0],
-        motif: motif || 'Ajustement annuel ou validation RH',
-        created_at: new Date().toISOString().split('T')[0],
-      };
-      setEmployeeHistory((prev) => [historyEntry, ...prev]);
+  // Employees & Payroll (backed directly by /api/employees REST endpoints)
+  const addEmployee = async (
+    empData: Omit<Employee, 'id'>
+  ): Promise<{ success: boolean; employee?: Employee; error?: string }> => {
+    const res = await apiRequest<{ data?: Employee }>('/api/employees', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...empData,
+        nom: sanitizeForSheet(empData.nom.trim()),
+        prenom: sanitizeForSheet(empData.prenom.trim()),
+        email: (empData.email || '').trim().toLowerCase(),
+        telephone: (empData.telephone || '').trim(),
+      }),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer cet employé.' };
     }
-
-    setEmployees((prev) =>
-      prev.map((e) => (e.id === id ? { ...e, ...empUpdates } : e))
-    );
-    logAction('modifier', 'Employees', id, target, empUpdates);
+    const created = res.data.data;
+    setEmployees((prev) => [...prev, created]);
+    return { success: true, employee: created };
   };
 
-  const deactivateEmployee = (id: string) => {
-    // RH-1: Désactiver un employé (jamais supprimer physiquement)
-    const target = employees.find((e) => e.id === id);
-    if (!target) return;
-    setEmployees((prev) =>
-      prev.map((e) => (e.id === id ? { ...e, statut: 'suspendu' } : e))
+  const updateEmployee = async (
+    id: string,
+    empUpdates: Partial<Employee>,
+    motif?: string
+  ): Promise<{ success: boolean; employee?: Employee; error?: string }> => {
+    const res = await apiRequest<{ data?: Employee; historyEntry?: EmployeeHistory | null }>(
+      `/api/employees/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...empUpdates,
+          ...(motif !== undefined ? { motif } : {}),
+        }),
+      }
     );
-    logAction('modifier', 'Employees', id, { statut: target.statut }, { statut: 'suspendu' });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier cet employé.' };
+    }
+    const updated = res.data.data;
+    setEmployees((prev) => prev.map((e) => (e.id === id ? updated : e)));
+    if (res.data.historyEntry) {
+      const entry = res.data.historyEntry;
+      setEmployeeHistory((prev) => [entry, ...prev]);
+    }
+    return { success: true, employee: updated };
+  };
+
+  const deactivateEmployee = async (
+    id: string
+  ): Promise<{ success: boolean; employee?: Employee; error?: string }> => {
+    return updateEmployee(id, { statut: 'suspendu' }, 'Suspension / désactivation du salarié');
+  };
+
+  const reactivateEmployee = async (
+    id: string
+  ): Promise<{ success: boolean; employee?: Employee; error?: string }> => {
+    return updateEmployee(id, { statut: 'actif' }, 'Réactivation du salarié');
+  };
+
+  const deleteEmployee = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/employees/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer cet employé.' };
+    }
+    setEmployees((prev) => prev.filter((e) => e.id !== id));
+    return { success: true };
   };
 
   const generateMonthlyPayroll = (monthStr: string) => {
@@ -1611,8 +1888,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setupAdmin,
         login,
         loginWithGoogle,
+        authNotice,
+        clearAuthNotice,
         logout,
         refreshAuthData,
+        isRefreshing,
+        lastRefreshedAt,
+        fetchAccessRequests,
+        approveAccessRequest,
+        rejectAccessRequest,
+        updateAccessRequest,
+        deleteAccessRequest,
+        exportAccessRequestsCsv,
         users,
         addUser,
         updateUser,
@@ -1636,6 +1923,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         addEmployee,
         updateEmployee,
         deactivateEmployee,
+        reactivateEmployee,
+        deleteEmployee,
         generateMonthlyPayroll,
         updatePayroll,
         validatePayroll,

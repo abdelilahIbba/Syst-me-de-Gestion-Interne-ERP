@@ -412,15 +412,17 @@ test('Firebase login never auto-creates users, enforces domain restriction on li
     assert.equal(rUnverified.status, 401);
     errors.add((await rUnverified.json()).error);
 
-    // 2) Unknown email matching ALLOWED_GOOGLE_DOMAIN must NOT auto-create
-    nextPayload = { uid: 'fb-2', email: 'newcomer@devnapp.ma', email_verified: true };
+    // 2) Unknown verified email matching ALLOWED_GOOGLE_DOMAIN must NOT auto-create a user; queued as waitlist_pending
+    nextPayload = { uid: 'fb-2', email: 'newcomer@devnapp.ma', name: 'Newcomer Test', email_verified: true };
     const rUnknown = await fetch(`${baseUrl}/api/auth/firebase`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ idToken: 'tok-unknown' }),
     });
-    assert.equal(rUnknown.status, 401);
-    errors.add((await rUnknown.json()).error);
+    assert.equal(rUnknown.status, 403);
+    const unknownBody = await rUnknown.json();
+    assert.equal(unknownBody.status, 'waitlist_pending');
+    assert.equal(Boolean(unknownBody.token), false);
 
     // 3) Existing active user outside ALLOWED_GOOGLE_DOMAIN is refused when domain is set
     nextPayload = { uid: 'fb-3', email: 'partner@external.org', email_verified: true };
@@ -452,14 +454,22 @@ test('Firebase login never auto-creates users, enforces domain restriction on li
     assert.equal(rInvalid.status, 401);
     errors.add((await rInvalid.json()).error);
 
-    // All refusal messages must be identical
+    // All 401 refusal messages must be identical
     assert.equal(errors.size, 1, `Expected uniform Firebase refusal message, got: ${[...errors].join(' | ')}`);
 
-    // No user was auto-created
+    // No user was auto-created, and newcomer was queued in access-requests as pending
     const afterUsers = await (
       await fetch(`${baseUrl}/api/users`, { headers: { Authorization: `Bearer ${superAdminToken}` } })
     ).json();
     assert.equal(afterUsers.data.length, initialCount);
+
+    const waitlistRes = await (
+      await fetch(`${baseUrl}/api/access-requests?status=pending`, {
+        headers: { Authorization: `Bearer ${superAdminToken}` },
+      })
+    ).json();
+    assert.equal(waitlistRes.success, true);
+    assert.ok(waitlistRes.data.some((r: { email: string; status: string }) => r.email === 'newcomer@devnapp.ma' && r.status === 'pending'));
 
     // 6) Existing active user matching ALLOWED_GOOGLE_DOMAIN succeeds
     shouldThrow = false;

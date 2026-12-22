@@ -35,7 +35,7 @@ export const Header: React.FC<HeaderProps> = ({
   isMobileSimOpen,
   activeViewTitle,
 }) => {
-  const { currentUser, roles, sheetsSyncStatus, syncWithGoogleSheets } = useApp();
+  const { currentUser, roles, sheetsSyncStatus, syncWithGoogleSheets, isRefreshing, refreshAuthData } = useApp();
   const { language, setLanguage, supportedLanguages, t, tRole } = useI18n();
   const activeRole = findRole(currentUser.role_id || currentUser.role, roles);
 
@@ -62,6 +62,18 @@ export const Header: React.FC<HeaderProps> = ({
 
       {/* End Controls */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Live Data Refresh (mobile & desktop) */}
+        <button
+          type="button"
+          onClick={() => void refreshAuthData()}
+          disabled={isRefreshing}
+          aria-label="Refresh data"
+          title="Actualiser les données"
+          className="w-9 h-9 xl:hidden rounded-[12px] ios-btn-secondary flex items-center justify-center shrink-0 disabled:opacity-60 cursor-pointer"
+        >
+          <RefreshCw className={`w-4 h-4 text-[#0284C7] ${isRefreshing ? 'animate-spin' : ''}`} />
+        </button>
+
         {/* Google Sheets Sync */}
         <button
           type="button"

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Language } from '../i18n/translations';
@@ -13,10 +13,12 @@ import {
   Mail,
   ShieldCheck,
   AlertCircle,
+  Clock,
   Loader2,
   Eye,
   EyeOff,
   ArrowRight,
+  ExternalLink,
   KeyRound,
 } from 'lucide-react';
 
@@ -75,7 +77,15 @@ const LanguageControl: React.FC<LanguageControlProps> = ({
 );
 
 export const AuthGate: React.FC = () => {
-  const { needsAdminSetup, bootstrapAdminEmail, setupAdmin, login, loginWithGoogle } = useApp();
+  const {
+    needsAdminSetup,
+    bootstrapAdminEmail,
+    setupAdmin,
+    login,
+    loginWithGoogle,
+    authNotice,
+    clearAuthNotice,
+  } = useApp();
   const { language, setLanguage, supportedLanguages, t, dir } = useI18n();
 
   const [email, setEmail] = useState(needsAdminSetup ? bootstrapAdminEmail : '');
@@ -84,15 +94,26 @@ export const AuthGate: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeTone, setNoticeTone] = useState<'error' | 'waitlist'>('error');
+  const [showOpenInNewTab, setShowOpenInNewTab] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [bgFailed, setBgFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
+
+  useEffect(() => {
+    if (authNotice) {
+      setNoticeTone(authNotice.tone);
+      setErrorMsg(authNotice.message);
+      clearAuthNotice();
+    }
+  }, [authNotice, clearAuthNotice]);
 
   const logoSrc = `${import.meta.env.BASE_URL}assets/aistudio/devnappLogo_10b7b539.jpg`;
 
   const handleSetupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setNoticeTone('error');
     if (password.length < 8) {
       setErrorMsg(t('auth.passwordMinLength'));
       return;
@@ -117,6 +138,7 @@ export const AuthGate: React.FC = () => {
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setNoticeTone('error');
     setSubmitting(true);
     try {
       const res = await login(email, password);
@@ -132,16 +154,36 @@ export const AuthGate: React.FC = () => {
 
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
+    setNoticeTone('error');
+    setShowOpenInNewTab(false);
     setSubmitting(true);
+    let navigatingAway = false;
     try {
       const res = await loginWithGoogle();
+      if (res.redirected) {
+        navigatingAway = true;
+        return;
+      }
       if (!res.success) {
-        setErrorMsg(res.error || t('login.authFailed'));
+        if (res.status === 'waitlist_pending') {
+          setNoticeTone('waitlist');
+          setErrorMsg(
+            res.error ||
+              'Votre compte Google est en liste d’attente. Un Admin ou Super Admin doit confirmer votre accès.'
+          );
+        } else {
+          setNoticeTone('error');
+          setErrorMsg(res.error || t('login.authFailed'));
+          if (res.code === 'auth/popup-blocked') {
+            setShowOpenInNewTab(true);
+          }
+        }
       }
     } catch {
+      setNoticeTone('error');
       setErrorMsg(t('login.authFailed'));
     } finally {
-      setSubmitting(false);
+      if (!navigatingAway) setSubmitting(false);
     }
   };
 
@@ -323,13 +365,40 @@ export const AuthGate: React.FC = () => {
             </div>
           )}
 
-          {errorMsg && (
+          {errorMsg && noticeTone === 'waitlist' && (
+            <div
+              role="status"
+              data-testid="waitlist-notice"
+              className="mb-5 p-3.5 bg-[#FFFBEB] border border-[#FDE68A] text-[#92400E] rounded-xl text-[13px] flex items-start gap-2.5"
+            >
+              <Clock className="w-4 h-4 text-[#B45309] shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold text-[#78350F]">Accès en attente de validation</div>
+                <span className="leading-snug block">{errorMsg}</span>
+              </div>
+            </div>
+          )}
+
+          {errorMsg && noticeTone === 'error' && (
             <div
               role="alert"
-              className="mb-5 p-3.5 bg-[#FDF2F4] border border-[#F2C6D0] text-[#9F1239] rounded-xl text-[13px] flex items-start gap-2.5"
+              className="mb-5 p-3.5 bg-[#FDF2F4] border border-[#F2C6D0] text-[#9F1239] rounded-xl text-[13px] space-y-2.5"
             >
-              <AlertCircle className="w-4 h-4 text-[#9F1239] shrink-0 mt-0.5" />
-              <span className="leading-snug">{errorMsg}</span>
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-[#9F1239] shrink-0 mt-0.5" />
+                <span className="leading-snug">{errorMsg}</span>
+              </div>
+              {showOpenInNewTab && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E5B3BF] text-[#9F1239] hover:bg-[#FFF5F7] text-xs font-semibold transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Ouvrir dans un nouvel onglet</span>
+                </a>
+              )}
             </div>
           )}
 

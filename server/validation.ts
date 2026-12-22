@@ -821,3 +821,17 @@ export function validateSyncCollectionRows(key: string, rows: unknown[]): Valida
   }
   return { valid: true };
 }
+
+export const MAX_ACCESS_REQUESTS = 1000;
+const ACCESS_REQUEST_STATUSES = new Set(['pending', 'approved', 'rejected']);
+
+export function validateAccessRequestFields(raw: Record<string, unknown>): ValidationResult {
+  const c = stripDangerousKeys(raw);
+  return runChecks([
+    checkString(c, 'name', 120),
+    checkString(c, 'notes', MAX_TEXT_MEDIUM),
+    checkString(c, 'assigned_role', 60),
+    checkString(c, 'employee_id', 80),
+    checkEnum(c, 'status', ACCESS_REQUEST_STATUSES),
+  ]);
+}

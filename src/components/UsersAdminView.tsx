@@ -11,16 +11,26 @@ import {
   RoleManagementSection,
   RolePermissionsMatrixSection,
 } from './UserRoleManagement';
-import { Users, Shield, KeyRound } from 'lucide-react';
+import { AccessRequestsSection } from './AccessRequestsSection';
+import { findRole, normalizeRoleKey } from '../utils/rbac';
+import { Users, Shield, KeyRound, Clock } from 'lucide-react';
 
 export const UsersAdminView: React.FC = () => {
-  const { hasUserPermission } = useApp();
+  const { currentUser, roles, hasUserPermission } = useApp();
   const { t } = useI18n();
   const canManageUsers = hasUserPermission('manage_users');
   const canManageRoles = hasUserPermission('manage_roles');
+  const isAdminOrSuperAdmin = (() => {
+    const norm = normalizeRoleKey(currentUser.role);
+    if (norm === 'admin' || norm === 'super_admin') return true;
+    const roleObj = findRole(currentUser.role_id || currentUser.role, roles);
+    if (!roleObj) return false;
+    const rNorm = normalizeRoleKey(roleObj.key);
+    return rNorm === 'admin' || rNorm === 'super_admin';
+  })();
 
-  const [tab, setTab] = useState<'users' | 'roles' | 'matrix'>(
-    canManageUsers ? 'users' : 'roles'
+  const [tab, setTab] = useState<'users' | 'waitlist' | 'roles' | 'matrix'>(
+    canManageUsers ? 'users' : isAdminOrSuperAdmin ? 'waitlist' : 'roles'
   );
 
   return (
@@ -45,6 +55,21 @@ export const UsersAdminView: React.FC = () => {
           >
             <Users className={`w-3.5 h-3.5 ${tab === 'users' ? 'text-[#0284C7]' : 'text-[#546A8E]'}`} />
             <span>{t('settings.tab.users')}</span>
+          </button>
+        )}
+
+        {isAdminOrSuperAdmin && (
+          <button
+            type="button"
+            onClick={() => setTab('waitlist')}
+            className={`flex items-center gap-2 px-3.5 py-2 rounded-[10px] text-xs font-semibold transition-all duration-150 active:scale-[0.97] whitespace-nowrap shrink-0 ${
+              tab === 'waitlist'
+                ? 'ios-segmented-active'
+                : 'text-[#3C5073] hover:text-[#0D1B38] hover:bg-[#F1F5FB]/60'
+            }`}
+          >
+            <Clock className={`w-3.5 h-3.5 ${tab === 'waitlist' ? 'text-[#0284C7]' : 'text-[#546A8E]'}`} />
+            <span>Liste d’attente (Google)</span>
           </button>
         )}
 
@@ -80,6 +105,7 @@ export const UsersAdminView: React.FC = () => {
       </div>
 
       {tab === 'users' && canManageUsers && <UserManagementSection />}
+      {tab === 'waitlist' && isAdminOrSuperAdmin && <AccessRequestsSection />}
       {tab === 'roles' && canManageRoles && <RoleManagementSection />}
       {tab === 'matrix' && canManageRoles && <RolePermissionsMatrixSection />}
     </div>

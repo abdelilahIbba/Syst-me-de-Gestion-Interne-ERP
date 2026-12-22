@@ -461,27 +461,48 @@ export function mergeCollectionRowsById<T extends { id?: string }>(
   return [...order.map((id) => byId.get(id)!), ...withoutId];
 }
 
-/**
- * Checks whether an email matches the optional ALLOWED_GOOGLE_DOMAIN env var.
- */
-export function isAllowedGoogleDomain(email: string, rawDomainEnv?: string): boolean {
-  const configured = (rawDomainEnv ?? process.env.ALLOWED_GOOGLE_DOMAIN ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/^@/, '');
-  if (!configured) return false;
-  const normalizedEmail = email.trim().toLowerCase();
-  return normalizedEmail.endsWith(`@${configured}`);
+let warnedMalformedGoogleDomain = false;
+
+function parseConfiguredGoogleDomains(rawDomainEnv?: string): string[] {
+  const raw = (rawDomainEnv ?? process.env.ALLOWED_GOOGLE_DOMAIN ?? '').trim();
+  if (!raw) return [];
+  return raw
+    .split(',')
+    .map((d) => d.trim().toLowerCase().replace(/^@/, ''))
+    .filter(Boolean);
 }
 
 /**
- * Enforces ALLOWED_GOOGLE_DOMAIN only when explicitly configured.
- * When unset/empty, returns true so pre-existing active user matching governs access.
+ * Checks whether an email matches the optional ALLOWED_GOOGLE_DOMAIN env var.
+ * Supports a single domain (e.g. "devnapp.ma") or comma-separated list (e.g. "devnapp.ma,devnapp.com").
+ */
+export function isAllowedGoogleDomain(email: string, rawDomainEnv?: string): boolean {
+  const domains = parseConfiguredGoogleDomains(rawDomainEnv);
+  if (domains.length === 0) return false;
+  const normalizedEmail = email.trim().toLowerCase();
+  return domains.some((domain) => normalizedEmail.endsWith(`@${domain}`));
+}
+
+/**
+ * Enforces ALLOWED_GOOGLE_DOMAIN only when explicitly configured with valid DNS domain(s) (containing a dot).
+ * When unset/empty or malformed (e.g. "devnapp" missing TLD), returns true so pre-existing active user matching
+ * and the Admin/Super Admin waitlist govern access instead of locking out every Google account.
  */
 export function passesOptionalGoogleDomainRestriction(email: string, rawDomainEnv?: string): boolean {
-  const configured = (rawDomainEnv ?? process.env.ALLOWED_GOOGLE_DOMAIN ?? '').trim();
-  if (!configured) return true;
-  return isAllowedGoogleDomain(email, configured);
+  const configured = parseConfiguredGoogleDomains(rawDomainEnv);
+  if (configured.length === 0) return true;
+  const validDomains = configured.filter((d) => /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(d));
+  if (validDomains.length === 0) {
+    if (!warnedMalformedGoogleDomain && rawDomainEnv === undefined) {
+      warnedMalformedGoogleDomain = true;
+      console.warn(
+        '[DEVNAPP Auth] Ignoring malformed ALLOWED_GOOGLE_DOMAIN (expected full domain like "devnapp.ma" or "devnapp.com").'
+      );
+    }
+    return true;
+  }
+  const normalizedEmail = email.trim().toLowerCase();
+  return validDomains.some((domain) => normalizedEmail.endsWith(`@${domain}`));
 }
 
 /**

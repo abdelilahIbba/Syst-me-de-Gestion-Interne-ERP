@@ -432,3 +432,21 @@ export interface PaymentReminder {
   message: string;
   statut: 'envoyé' | 'lu' | 'en attente';
 }
+
+export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
+
+export interface AccessRequest {
+  id: string;
+  firebase_uid: string;
+  email: string;
+  name: string;
+  status: AccessRequestStatus;
+  assigned_role?: string;
+  employee_id?: string;
+  notes?: string;
+  attempt_count: number;
+  requested_at: string;
+  last_attempt_at: string;
+  reviewed_by?: string;
+  reviewed_at?: string;
+}

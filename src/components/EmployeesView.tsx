@@ -3,15 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Employee, ContractType, EmployeeStatus } from '../types';
-import { formatDH } from '../utils/calculations';
+import { formatDH, sanitizeForSheet } from '../utils/calculations';
 import {
   UserPlus,
   Search,
   AlertCircle,
+  CheckCircle2,
   History,
   Phone,
   Mail,
@@ -19,49 +20,87 @@ import {
   X,
   Edit2,
   UserX,
+  UserCheck,
+  Trash2,
   Download,
+  RefreshCw,
+  Loader2,
 } from 'lucide-react';
 
+const createEmptyEmployeeForm = () => ({
+  matricule: '',
+  nom: '',
+  prenom: '',
+  cin: '',
+  date_naissance: '1995-01-01',
+  telephone: '+212 6',
+  email: '',
+  adresse: 'Casablanca',
+  poste: 'Développeur Full-Stack',
+  departement: 'Technique',
+  type_contrat: 'CDI' as ContractType,
+  date_embauche: new Date().toISOString().split('T')[0],
+  date_fin_contrat: '',
+  salaire_brut_base: 12000,
+  salaire_net_base: 9800,
+  numero_cnss: '',
+  mode_paiement: 'virement' as Employee['mode_paiement'],
+  rib: '',
+  statut: 'actif' as EmployeeStatus,
+  hourly_cost: 150,
+});
+
 export const EmployeesView: React.FC = () => {
-  const { employees, employeeHistory, addEmployee, updateEmployee, deactivateEmployee } = useApp();
+  const {
+    employees,
+    employeeHistory,
+    addEmployee,
+    updateEmployee,
+    deactivateEmployee,
+    reactivateEmployee,
+    deleteEmployee,
+    refreshAuthData,
+    isRefreshing,
+  } = useApp();
   const { t } = useI18n();
 
+  const detailCardRef = useRef<HTMLDivElement | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterDepartement, setFilterDepartement] = useState('all');
   const [filterStatut, setFilterStatut] = useState('all');
-  const [selectedEmployee, setSelectedEmployee] = useState<Employee | null>(employees[0] || null);
+  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string | null>(null);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [confirmDeleteEmp, setConfirmDeleteEmp] = useState<Employee | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
-  // New employee form state
-  const [formData, setFormData] = useState({
-    matricule: `MAT-00${employees.length + 1}`,
-    nom: '',
-    prenom: '',
-    cin: '',
-    date_naissance: '1995-01-01',
-    telephone: '+212 6',
-    email: '',
-    adresse: 'Casablanca',
-    poste: 'Développeur Full-Stack',
-    departement: 'Technique',
-    type_contrat: 'CDI' as ContractType,
-    date_embauche: new Date().toISOString().split('T')[0],
-    date_fin_contrat: '',
-    salaire_brut_base: 12000,
-    salaire_net_base: 9800,
-    numero_cnss: '',
-    mode_paiement: 'virement' as const,
-    rib: '',
-    statut: 'actif' as EmployeeStatus,
-    hourly_cost: 150,
-  });
-
-  // Edit employee state with reason (motif)
+  const [formData, setFormData] = useState(createEmptyEmployeeForm);
   const [editData, setEditData] = useState<Partial<Employee>>({});
   const [editMotif, setEditMotif] = useState('');
 
-  const departments = ['Technique', 'Finance', 'Commercial', 'Ressources Humaines', 'Direction', 'Support & Déploiement'];
+  const departments = [
+    'Technique',
+    'Finance',
+    'Commercial',
+    'Ressources Humaines',
+    'Direction',
+    'Support & Déploiement',
+  ];
+
+  // Always derive selectedEmployee from live employees list so edits/status/refresh are never stale
+  const selectedEmployee = useMemo(() => {
+    if (selectedEmployeeId) {
+      const found = employees.find((e) => e.id === selectedEmployeeId);
+      if (found) return found;
+    }
+    return employees[0] || null;
+  }, [employees, selectedEmployeeId]);
+
+  const showFeedback = (type: 'success' | 'error', message: string) => {
+    setFeedback({ type, message });
+    window.setTimeout(() => setFeedback(null), 5000);
+  };
 
   const translateEmployeeStatus = (status: EmployeeStatus) => {
     if (status === 'actif') return t('emp.status.actif');
@@ -69,7 +108,6 @@ export const EmployeesView: React.FC = () => {
     return t('emp.status.sorti');
   };
 
-  // Check CDD / Stage expiration < 30 days (RH-9)
   const isExpiringSoon = (emp: Employee) => {
     if (!emp.date_fin_contrat) return false;
     const diff = new Date(emp.date_fin_contrat).getTime() - new Date().getTime();
@@ -78,54 +116,150 @@ export const EmployeesView: React.FC = () => {
   };
 
   const filteredEmployees = employees.filter((emp) => {
+    const term = searchTerm.toLowerCase();
     const matchesSearch =
-      emp.nom.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emp.prenom.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emp.matricule.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emp.poste.toLowerCase().includes(searchTerm.toLowerCase());
+      emp.nom.toLowerCase().includes(term) ||
+      emp.prenom.toLowerCase().includes(term) ||
+      (emp.matricule || '').toLowerCase().includes(term) ||
+      (emp.poste || '').toLowerCase().includes(term);
     const matchesDept = filterDepartement === 'all' || emp.departement === filterDepartement;
     const matchesStatut = filterStatut === 'all' || emp.statut === filterStatut;
     return matchesSearch && matchesDept && matchesStatut;
   });
 
-  const handleCreateEmployee = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!formData.nom || !formData.prenom || !formData.email) return;
+  const handleSelectEmployee = (emp: Employee) => {
+    setSelectedEmployeeId(emp.id);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.requestAnimationFrame(() => {
+        detailCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+    }
+  };
 
-    const created = addEmployee({
-      ...formData,
-      matricule: `MAT-00${employees.length + 1}`,
-    });
-    setIsNewModalOpen(false);
-    setSelectedEmployee(created);
+  const handleOpenNew = () => {
+    setFormData(createEmptyEmployeeForm());
+    setIsNewModalOpen(true);
+  };
+
+  const handleCreateEmployee = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formData.nom.trim() || !formData.prenom.trim() || !formData.email.trim()) return;
+    setSubmitting(true);
+    try {
+      const res = await addEmployee({
+        ...formData,
+        matricule: formData.matricule.trim(),
+        nom: formData.nom.trim(),
+        prenom: formData.prenom.trim(),
+        email: formData.email.trim().toLowerCase(),
+        telephone: formData.telephone.trim(),
+        salaire_brut_base: Number(formData.salaire_brut_base) || 0,
+        salaire_net_base: Number(formData.salaire_net_base) || 0,
+        hourly_cost: Number(formData.hourly_cost) || 0,
+      });
+      if (!res.success || !res.employee) {
+        showFeedback('error', res.error || 'Échec de la création de l’employé.');
+        return;
+      }
+      setIsNewModalOpen(false);
+      setSelectedEmployeeId(res.employee.id);
+      setFormData(createEmptyEmployeeForm());
+      showFeedback('success', `Employé ${res.employee.prenom} ${res.employee.nom} ajouté (${res.employee.matricule}).`);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleOpenEdit = (emp: Employee) => {
     setEditData({
+      prenom: emp.prenom,
+      nom: emp.nom,
       poste: emp.poste,
       departement: emp.departement,
       type_contrat: emp.type_contrat,
+      statut: emp.statut,
       salaire_brut_base: emp.salaire_brut_base,
       salaire_net_base: emp.salaire_net_base,
       telephone: emp.telephone,
       email: emp.email,
+      adresse: emp.adresse,
+      cin: emp.cin,
+      numero_cnss: emp.numero_cnss,
       rib: emp.rib,
       hourly_cost: emp.hourly_cost,
+      date_fin_contrat: emp.date_fin_contrat || '',
     });
     setEditMotif('');
     setIsEditModalOpen(true);
   };
 
-  const handleSaveEdit = (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedEmployee) return;
+    setSubmitting(true);
+    try {
+      const res = await updateEmployee(
+        selectedEmployee.id,
+        {
+          ...editData,
+          salaire_brut_base: Number(editData.salaire_brut_base) || 0,
+          salaire_net_base: Number(editData.salaire_net_base) || 0,
+          hourly_cost: Number(editData.hourly_cost) || 0,
+        },
+        editMotif
+      );
+      if (!res.success) {
+        showFeedback('error', res.error || 'Échec de la modification de l’employé.');
+        return;
+      }
+      setIsEditModalOpen(false);
+      showFeedback('success', `Fiche de ${res.employee?.prenom || selectedEmployee.prenom} mise à jour.`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
-    updateEmployee(selectedEmployee.id, editData, editMotif);
-    setSelectedEmployee({ ...selectedEmployee, ...editData });
-    setIsEditModalOpen(false);
+  const handleToggleStatus = async (emp: Employee) => {
+    setSubmitting(true);
+    try {
+      const res = emp.statut === 'actif' ? await deactivateEmployee(emp.id) : await reactivateEmployee(emp.id);
+      if (!res.success) {
+        showFeedback('error', res.error || 'Impossible de modifier le statut.');
+        return;
+      }
+      showFeedback(
+        'success',
+        emp.statut === 'actif'
+          ? `${emp.prenom} ${emp.nom} est maintenant suspendu.`
+          : `${emp.prenom} ${emp.nom} est réactivé.`
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!confirmDeleteEmp) return;
+    setSubmitting(true);
+    try {
+      const res = await deleteEmployee(confirmDeleteEmp.id);
+      if (!res.success) {
+        showFeedback('error', res.error || 'Impossible de supprimer cet employé.');
+        setConfirmDeleteEmp(null);
+        return;
+      }
+      if (selectedEmployeeId === confirmDeleteEmp.id) {
+        setSelectedEmployeeId(null);
+      }
+      showFeedback('success', `Employé ${confirmDeleteEmp.prenom} ${confirmDeleteEmp.nom} supprimé.`);
+      setConfirmDeleteEmp(null);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const exportEmployeesCSV = () => {
+    const csvCell = (val: unknown) => `"${sanitizeForSheet(val === undefined || val === null ? '' : String(val)).replace(/"/g, '""')}"`;
     const headers = ['Matricule', 'Nom', 'Prénom', 'Poste', 'Département', 'Contrat', 'Salaire Brut', 'Statut', 'Email'];
     const rows = employees.map((e) => [
       e.matricule,
@@ -138,18 +272,38 @@ export const EmployeesView: React.FC = () => {
       e.statut,
       e.email,
     ]);
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csvText = '\uFEFF' + [headers.map(csvCell).join(';'), ...rows.map((r) => r.map(csvCell).join(';'))].join('\r\n');
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
+    link.href = url;
     link.setAttribute('download', `employes_devnapp_${new Date().toISOString().split('T')[0]}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (
     <div className="space-y-6">
+      {feedback && (
+        <div
+          role={feedback.type === 'error' ? 'alert' : 'status'}
+          className={`p-3.5 rounded-[18px] border text-xs font-medium flex items-center gap-2.5 ${
+            feedback.type === 'success'
+              ? 'bg-[#F0FDF4] border-[#BBF7D0] text-[#166534]'
+              : 'bg-[#FDF2F4] border-[#F2C6D0] text-[#9F1239]'
+          }`}
+        >
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
+          <span>{feedback.message}</span>
+        </div>
+      )}
+
       {/* Top action bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -159,17 +313,28 @@ export const EmployeesView: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
+            type="button"
+            onClick={() => void refreshAuthData()}
+            disabled={isRefreshing}
+            title="Actualiser"
+            className="flex items-center justify-center w-9 h-9 min-h-[38px] ios-btn-secondary shrink-0 disabled:opacity-60 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-[#0284C7] ${isRefreshing ? 'animate-spin' : ''}`} />
+          </button>
+          <button
+            type="button"
             onClick={exportEmployeesCSV}
-            className="flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs ios-btn-secondary whitespace-nowrap shrink-0"
+            className="flex items-center gap-1.5 px-3.5 py-2 min-h-[38px] text-xs ios-btn-secondary whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-[#0284C7]" />
             <span>{t('common.exportCsv')}</span>
           </button>
           <button
-            onClick={() => setIsNewModalOpen(true)}
-            className="flex items-center gap-1.5 px-4 py-2 min-h-[38px] text-xs ios-btn-primary whitespace-nowrap shrink-0"
+            type="button"
+            onClick={handleOpenNew}
+            className="flex items-center gap-1.5 px-4 py-2 min-h-[38px] text-xs ios-btn-primary whitespace-nowrap shrink-0 cursor-pointer"
           >
             <UserPlus className="w-4 h-4" />
             <span>{t('emp.addBtn')}</span>
@@ -242,7 +407,7 @@ export const EmployeesView: React.FC = () => {
               return (
                 <div
                   key={emp.id}
-                  onClick={() => setSelectedEmployee(emp)}
+                  onClick={() => handleSelectEmployee(emp)}
                   className={`p-3.5 cursor-pointer transition-colors space-y-2 ${
                     isSelected ? 'bg-[#DCE9F9]' : 'hover:bg-[#E7EFFA]'
                   }`}
@@ -313,7 +478,7 @@ export const EmployeesView: React.FC = () => {
                   return (
                     <tr
                       key={emp.id}
-                      onClick={() => setSelectedEmployee(emp)}
+                      onClick={() => handleSelectEmployee(emp)}
                       className={`cursor-pointer transition-colors ${
                         isSelected ? 'bg-[#DCE9F9] font-medium' : 'hover:bg-[#E7EFFA]'
                       }`}
@@ -376,45 +541,76 @@ export const EmployeesView: React.FC = () => {
           </div>
         </div>
 
-        {/* Right Detail: Employee 360° Card (RH-2 & RH-3) */}
-        <div className="lg:col-span-5 ios-card p-4 sm:p-5 space-y-5">
+        {/* Right Detail: Employee 360° Card */}
+        <div ref={detailCardRef} className="lg:col-span-5 ios-card p-4 sm:p-5 space-y-5 scroll-mt-20">
           {selectedEmployee ? (
             <>
               {/* Header card */}
-              <div className="flex items-start justify-between pb-4 border-b border-[#DAE5F2]">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-[16px] bg-[#DFF0FC] border border-[#A5D3F3] text-[#0369A1] flex items-center justify-center font-bold text-lg shadow-2xs">
+              <div className="flex items-start justify-between gap-2 pb-4 border-b border-[#DAE5F2]">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-[16px] bg-[#DFF0FC] border border-[#A5D3F3] text-[#0369A1] flex items-center justify-center font-bold text-lg shadow-2xs shrink-0">
                     {selectedEmployee.prenom.charAt(0)}
                     {selectedEmployee.nom.charAt(0)}
                   </div>
-                  <div>
-                    <h3 className="text-base font-bold text-[#0D1B38] tracking-tight">
+                  <div className="min-w-0">
+                    <h3 className="text-base font-bold text-[#0D1B38] tracking-tight truncate">
                       {selectedEmployee.prenom} {selectedEmployee.nom}
                     </h3>
-                    <div className="text-xs text-[#546A8E]">{selectedEmployee.poste}</div>
-                    <div className="text-[11px] text-[#627799] font-mono mt-0.5">
-                      {selectedEmployee.matricule} · CIN: {selectedEmployee.cin}
+                    <div className="text-xs text-[#546A8E] truncate">{selectedEmployee.poste}</div>
+                    <div className="text-[11px] text-[#627799] font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
+                      <span>{selectedEmployee.matricule}</span>
+                      {selectedEmployee.cin && <span>· CIN: {selectedEmployee.cin}</span>}
+                      <span
+                        className={`font-sans font-semibold ${
+                          selectedEmployee.statut === 'actif'
+                            ? 'text-emerald-700'
+                            : selectedEmployee.statut === 'suspendu'
+                            ? 'text-amber-700'
+                            : 'text-[#627799]'
+                        }`}
+                      >
+                        · {translateEmployeeStatus(selectedEmployee.statut)}
+                      </span>
                     </div>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
+                    type="button"
+                    disabled={submitting}
                     onClick={() => handleOpenEdit(selectedEmployee)}
-                    className="w-9 h-9 ios-btn-secondary flex items-center justify-center"
+                    className="w-9 h-9 ios-btn-secondary flex items-center justify-center disabled:opacity-60 cursor-pointer"
                     title={t('emp.editTooltip')}
                   >
                     <Edit2 className="w-4 h-4" />
                   </button>
-                  {selectedEmployee.statut === 'actif' && (
-                    <button
-                      onClick={() => deactivateEmployee(selectedEmployee.id)}
-                      className="w-9 h-9 rounded-[12px] bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] hover:bg-[#F9D8DF] active:scale-[0.94] flex items-center justify-center transition-all"
-                      title={t('emp.deactivateTooltip')}
-                    >
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleToggleStatus(selectedEmployee)}
+                    className={`w-9 h-9 rounded-[12px] active:scale-[0.94] flex items-center justify-center transition-all disabled:opacity-60 cursor-pointer ${
+                      selectedEmployee.statut === 'actif'
+                        ? 'bg-[#FEF3C7] border border-[#FDE68A] text-[#92400E] hover:bg-[#FDE68A]'
+                        : 'bg-[#DCFCE7] border border-[#BBF7D0] text-[#166534] hover:bg-[#BBF7D0]'
+                    }`}
+                    title={selectedEmployee.statut === 'actif' ? t('emp.deactivateTooltip') : 'Réactiver'}
+                  >
+                    {selectedEmployee.statut === 'actif' ? (
                       <UserX className="w-4 h-4" />
-                    </button>
-                  )}
+                    ) : (
+                      <UserCheck className="w-4 h-4" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => setConfirmDeleteEmp(selectedEmployee)}
+                    className="w-9 h-9 rounded-[12px] bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] hover:bg-[#F9D8DF] active:scale-[0.94] flex items-center justify-center transition-all disabled:opacity-60 cursor-pointer"
+                    title="Supprimer l'employé"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
                 </div>
               </div>
 
@@ -422,19 +618,19 @@ export const EmployeesView: React.FC = () => {
               <div className="space-y-2 text-xs">
                 <div className="flex items-center gap-2 text-[#3B4F73]">
                   <Mail className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
-                  <span>{selectedEmployee.email}</span>
+                  <span className="truncate">{selectedEmployee.email || '—'}</span>
                 </div>
                 <div className="flex items-center gap-2 text-[#3B4F73]">
                   <Phone className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
-                  <span dir="ltr">{selectedEmployee.telephone}</span>
+                  <span dir="ltr">{selectedEmployee.telephone || '—'}</span>
                 </div>
                 <div className="flex items-center gap-2 text-[#3B4F73]">
                   <MapPin className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />
-                  <span>{selectedEmployee.adresse}</span>
+                  <span>{selectedEmployee.adresse || '—'}</span>
                 </div>
               </div>
 
-              {/* Contract & Compensation (RH-2) */}
+              {/* Contract & Compensation */}
               <div className="ios-well p-3.5 space-y-2.5 text-xs">
                 <div className="font-semibold text-[#0D1B38] flex items-center justify-between">
                   <span>{t('emp.contractSection')}</span>
@@ -479,7 +675,7 @@ export const EmployeesView: React.FC = () => {
                 </div>
               </div>
 
-              {/* Automatic Change History (RH-3) */}
+              {/* Automatic Change History */}
               <div className="space-y-2 pt-2">
                 <div className="text-xs font-semibold text-[#0D1B38] flex items-center gap-1.5">
                   <History className="w-3.5 h-3.5 text-[#0284C7]" />
@@ -523,12 +719,16 @@ export const EmployeesView: React.FC = () => {
             <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
             <div className="flex items-center justify-between border-b border-[#DAE5F2] pb-3">
               <h3 className="text-base font-bold text-[#0D1B38] tracking-tight">{t('emp.modalNewTitle')}</h3>
-              <button onClick={() => setIsNewModalOpen(false)} className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] text-[#546A8E] hover:text-[#0D1B38] active:scale-[0.93] flex items-center justify-center transition-all">
+              <button
+                type="button"
+                onClick={() => setIsNewModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] text-[#546A8E] hover:text-[#0D1B38] active:scale-[0.93] flex items-center justify-center transition-all"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateEmployee} className="space-y-4 text-xs">
+            <form onSubmit={(e) => void handleCreateEmployee(e)} className="space-y-4 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.lastName')}</label>
@@ -639,6 +839,7 @@ export const EmployeesView: React.FC = () => {
                   <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.baseGross')}</label>
                   <input
                     type="number"
+                    min={0}
                     value={formData.salaire_brut_base}
                     onChange={(e) => setFormData({ ...formData, salaire_brut_base: Number(e.target.value) })}
                     className="w-full p-2.5 ios-input font-mono"
@@ -673,15 +874,17 @@ export const EmployeesView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setIsNewModalOpen(false)}
-                  className="px-4 py-2 min-h-[38px] ios-btn-secondary"
+                  className="px-4 py-2 min-h-[38px] ios-btn-secondary cursor-pointer"
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 min-h-[38px] ios-btn-primary"
+                  disabled={submitting}
+                  className="px-4 py-2 min-h-[38px] ios-btn-primary flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                 >
-                  {t('emp.saveNewBtn')}
+                  {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{t('emp.saveNewBtn')}</span>
                 </button>
               </div>
             </form>
@@ -689,45 +892,149 @@ export const EmployeesView: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: Edit Employee (Poste / Salaire / Contrat) */}
+      {/* Modal: Edit Employee */}
       {isEditModalOpen && selectedEmployee && (
         <div className="fixed inset-0 ios-sheet-backdrop flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
-          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-md w-full max-h-[92vh] overflow-y-auto p-4 sm:p-6 space-y-4">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-lg w-full max-h-[92vh] overflow-y-auto p-4 sm:p-6 space-y-4">
             <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
             <div className="flex items-center justify-between border-b border-[#DAE5F2] pb-3">
               <h3 className="text-base font-bold text-[#0D1B38] tracking-tight">
                 {t('emp.modalEditTitle', { name: `${selectedEmployee.prenom} ${selectedEmployee.nom}` })}
               </h3>
-              <button onClick={() => setIsEditModalOpen(false)} className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] text-[#546A8E] hover:text-[#0D1B38] active:scale-[0.93] flex items-center justify-center transition-all">
+              <button
+                type="button"
+                onClick={() => setIsEditModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] text-[#546A8E] hover:text-[#0D1B38] active:scale-[0.93] flex items-center justify-center transition-all"
+              >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveEdit} className="space-y-3.5 text-xs">
-              <div>
-                <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.role')}</label>
-                <input
-                  type="text"
-                  value={editData.poste || ''}
-                  onChange={(e) => setEditData({ ...editData, poste: e.target.value })}
-                  className="w-full p-2.5 ios-input"
-                />
+            <form onSubmit={(e) => void handleSaveEdit(e)} className="space-y-3.5 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.firstName')}</label>
+                  <input
+                    type="text"
+                    required
+                    value={editData.prenom || ''}
+                    onChange={(e) => setEditData({ ...editData, prenom: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.lastName')}</label>
+                  <input
+                    type="text"
+                    required
+                    value={editData.nom || ''}
+                    onChange={(e) => setEditData({ ...editData, nom: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.email')}</label>
+                  <input
+                    type="email"
+                    required
+                    value={editData.email || ''}
+                    onChange={(e) => setEditData({ ...editData, email: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.phone')}</label>
+                  <input
+                    type="text"
+                    value={editData.telephone || ''}
+                    onChange={(e) => setEditData({ ...editData, telephone: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.role')}</label>
+                  <input
+                    type="text"
+                    value={editData.poste || ''}
+                    onChange={(e) => setEditData({ ...editData, poste: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.dept')}</label>
+                  <select
+                    value={editData.departement || 'Technique'}
+                    onChange={(e) => setEditData({ ...editData, departement: e.target.value })}
+                    className="w-full p-2.5 ios-input"
+                  >
+                    {departments.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.contractType')}</label>
+                  <select
+                    value={editData.type_contrat || 'CDI'}
+                    onChange={(e) => setEditData({ ...editData, type_contrat: e.target.value as ContractType })}
+                    className="w-full p-2.5 ios-input"
+                  >
+                    <option value="CDI">CDI</option>
+                    <option value="CDD">CDD</option>
+                    <option value="Stage">Stage</option>
+                    <option value="Freelance">Freelance</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">Statut</label>
+                  <select
+                    value={editData.statut || 'actif'}
+                    onChange={(e) => setEditData({ ...editData, statut: e.target.value as EmployeeStatus })}
+                    className="w-full p-2.5 ios-input"
+                  >
+                    <option value="actif">{t('emp.status.actif')}</option>
+                    <option value="suspendu">{t('emp.status.suspendu')}</option>
+                    <option value="sorti">{t('emp.status.sorti')}</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.grossLabel')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editData.salaire_brut_base ?? 0}
+                    onChange={(e) => setEditData({ ...editData, salaire_brut_base: Number(e.target.value) })}
+                    className="w-full p-2.5 ios-input font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.netEst')}</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editData.salaire_net_base ?? 0}
+                    onChange={(e) => setEditData({ ...editData, salaire_net_base: Number(e.target.value) })}
+                    className="w-full p-2.5 ios-input font-mono"
+                  />
+                </div>
               </div>
 
               <div>
-                <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.grossLabel')}</label>
-                <input
-                  type="number"
-                  value={editData.salaire_brut_base || 0}
-                  onChange={(e) => setEditData({ ...editData, salaire_brut_base: Number(e.target.value) })}
-                  className="w-full p-2.5 ios-input font-mono"
-                />
-              </div>
-
-              <div>
-                <label className="block text-[#3B4F73] mb-1 font-medium">
-                  {t('emp.field.reason')}
-                </label>
+                <label className="block text-[#3B4F73] mb-1 font-medium">{t('emp.field.reason')}</label>
                 <input
                   type="text"
                   required
@@ -742,18 +1049,59 @@ export const EmployeesView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setIsEditModalOpen(false)}
-                  className="px-4 py-2 min-h-[38px] ios-btn-secondary"
+                  className="px-4 py-2 min-h-[38px] ios-btn-secondary cursor-pointer"
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 min-h-[38px] ios-btn-primary"
+                  disabled={submitting}
+                  className="px-4 py-2 min-h-[38px] ios-btn-primary flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
                 >
-                  {t('emp.saveEditBtn')}
+                  {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{t('emp.saveEditBtn')}</span>
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm Delete Employee */}
+      {confirmDeleteEmp && (
+        <div className="fixed inset-0 ios-sheet-backdrop flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-md w-full p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-[#DAE5F2] pb-3">
+              <h3 className="text-base font-bold text-[#0D1B38]">Supprimer l’employé</h3>
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteEmp(null)}
+                className="w-8 h-8 rounded-full bg-[#E5EDF8] text-[#546A8E] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-[#546A8E] leading-relaxed">
+              Voulez-vous supprimer définitivement <strong className="text-[#0D1B38]">{confirmDeleteEmp.prenom} {confirmDeleteEmp.nom}</strong> ({confirmDeleteEmp.matricule}) ? Si l’employé a des bulletins de paie ou un compte utilisateur lié, utilisez plutôt la suspension.
+            </p>
+            <div className="pt-2 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteEmp(null)}
+                className="px-4 py-2 min-h-[38px] ios-btn-secondary text-xs cursor-pointer"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => void handleConfirmDelete()}
+                className="px-4 py-2 min-h-[38px] rounded-[12px] bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+              >
+                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>Supprimer</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

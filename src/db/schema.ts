@@ -220,3 +220,21 @@ export const appStateMeta = pgTable('app_state_meta', {
   value: text('value').notNull(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
+
+export const accessRequests = pgTable('access_requests', {
+  id: text('id').primaryKey(),
+  firebaseUid: text('firebase_uid').notNull().unique(),
+  email: text('email').notNull().unique(),
+  name: text('name').notNull(),
+  status: text('status').notNull().default('pending'),
+  assignedRole: text('assigned_role'),
+  employeeId: text('employee_id'),
+  notes: text('notes').notNull().default(''),
+  attemptCount: integer('attempt_count').notNull().default(1),
+  requestedAt: text('requested_at').notNull(),
+  lastAttemptAt: text('last_attempt_at').notNull(),
+  reviewedBy: text('reviewed_by'),
+  reviewedAt: text('reviewed_at'),
+  payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow(),
+});

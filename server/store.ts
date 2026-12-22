@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  AccessRequest,
   AppSettings,
   AttendanceRecord,
   AuditLogEntry,
@@ -49,6 +50,7 @@ import {
 
 export interface StoredUser extends Omit<User, 'password'> {
   passwordHash?: string;
+  firebase_uid?: string;
 }
 
 export interface ErpCounters {
@@ -83,6 +85,7 @@ export interface PersistedDatabase extends ErpBusinessState {
   updatedAt: string;
   users: StoredUser[];
   roles: Role[];
+  accessRequests: AccessRequest[];
   adminBootstrapped: boolean;
 }
 
@@ -123,6 +126,7 @@ export function createSeedDatabase(adminPasswordHash?: string): PersistedDatabas
     updatedAt: new Date().toISOString(),
     users,
     roles: deepClone(initialRoles),
+    accessRequests: [],
     adminBootstrapped: Boolean(adminPasswordHash),
     settings: deepClone(initialSettings),
     auditLogs: deepClone(initialAuditLogs),
@@ -171,6 +175,7 @@ export function loadDatabaseFromDisk(
         counters: { ...seed.counters, ...(parsed.counters || {}) },
         users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : seed.users,
         roles: Array.isArray(parsed.roles) && parsed.roles.length > 0 ? parsed.roles : seed.roles,
+        accessRequests: Array.isArray(parsed.accessRequests) ? parsed.accessRequests : [],
         adminBootstrapped: Boolean(parsed.adminBootstrapped || adminPasswordHash),
       };
       // If ADMIN_PASSWORD env var is newly supplied, ensure primary super_admin can use it
