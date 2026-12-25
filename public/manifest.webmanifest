@@ -1,28 +1,28 @@
 {
-  "id": "/Syst-me-de-Gestion-Interne-ERP/",
+  "id": "./",
   "name": "DEVNAPP SARL ERP",
   "short_name": "DEVNAPP",
   "description": "DEVNAPP SARL - Internal Management System ERP",
-  "start_url": "/Syst-me-de-Gestion-Interne-ERP/",
-  "scope": "/Syst-me-de-Gestion-Interne-ERP/",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "theme_color": "#0B1733",
   "background_color": "#010217",
   "icons": [
     {
-      "src": "/Syst-me-de-Gestion-Interne-ERP/pwa-192x192.png",
+      "src": "./pwa-192x192.png",
       "sizes": "192x192",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/Syst-me-de-Gestion-Interne-ERP/pwa-512x512.png",
+      "src": "./pwa-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any"
     },
     {
-      "src": "/Syst-me-de-Gestion-Interne-ERP/pwa-maskable-512x512.png",
+      "src": "./pwa-maskable-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"

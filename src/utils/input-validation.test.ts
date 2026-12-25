@@ -26,7 +26,9 @@ import {
   stripDangerousKeys,
   validateSettingsPatch,
   validateSiteVisitFields,
+  validateSyncCollectionRows,
 } from '../../server/validation.ts';
+import { createSeedDatabase } from '../../server/store.ts';
 import { toSafeExternalHref, toSafeImageSrc } from './safeUrl.ts';
 
 // Minimal valid magic-byte payloads
@@ -411,3 +413,30 @@ test('API routes reject unsafe URLs, spoofed/SVG images, invalid enums/ranges, a
   const validClientBody = await validClientRes.json();
   assert.equal(validClientBody.data.type, 'société');
 });
+
+test('All seeded ERP collections and settings pass /api/erp/sync validation', () => {
+  const seed = createSeedDatabase();
+  const settingsRes = validateSettingsPatch(seed.settings as unknown as Record<string, unknown>);
+  assert.equal(settingsRes.valid, true, `Seeded settings invalid: ${JSON.stringify(settingsRes)}`);
+
+  const arrayKeys = [
+    'payrolls',
+    'clients',
+    'projects',
+    'contracts',
+    'invoices',
+    'quotes',
+    'payments',
+    'expenses',
+    'expenseCategories',
+    'dailyReports',
+    'attendanceRecords',
+    'siteVisits',
+  ] as const;
+
+  for (const key of arrayKeys) {
+    const res = validateSyncCollectionRows(key, seed[key] as unknown[]);
+    assert.equal(res.valid, true, `Seeded ${key} invalid: ${JSON.stringify(res)}`);
+  }
+});
+

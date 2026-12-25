@@ -910,7 +910,6 @@ export const initialSiteVisits: SiteVisit[] = [
     materiel_utilise: 'Adaptateur 24V Epson, Câble Cat6 blindé 5m',
     facturable: true,
     montant_facturable: 1200,
-    signature_client_url: 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><path d="M10 40 Q 50 10 90 40 T 170 30" stroke="%230f172a" stroke-width="2" fill="none"/></svg>',
     expenses: [
       {
         id: 'VEXP-001',

@@ -10,9 +10,26 @@ export default defineConfig(({command}) => {
     base: command === 'build' ? GITHUB_PAGES_BASE : '/',
     plugins: [react(), tailwindcss()],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'recharts',
+        'xlsx',
+        'jspdf',
+        'jspdf-autotable',
+        'firebase/app',
+        'firebase/auth',
+      ],
     },
     build: {
       rolldownOptions: {

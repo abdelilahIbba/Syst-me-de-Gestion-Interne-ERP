@@ -209,7 +209,27 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       expenses: expRows.map((r) => r.payload as unknown as Expense),
       dailyReports: reportRows.map((r) => r.payload as unknown as DailyReport),
       attendanceRecords: attRows.map((r) => r.payload as unknown as AttendanceRecord),
-      siteVisits: visitRows.map((r) => r.payload as unknown as SiteVisit),
+      siteVisits: await (async () => {
+        const cleanedVisits: SiteVisit[] = [];
+        for (const row of visitRows) {
+          const visit = row.payload as unknown as SiteVisit;
+          if (
+            typeof visit.signature_client_url === 'string' &&
+            visit.signature_client_url.trim().toLowerCase().startsWith('data:image/svg+xml')
+          ) {
+            const { signature_client_url: _removed, ...rest } = visit;
+            const cleaned = rest as SiteVisit;
+            cleanedVisits.push(cleaned);
+            await db
+              .update(schema.siteVisits)
+              .set({ payload: cleaned as unknown as Record<string, unknown> })
+              .where(eq(schema.siteVisits.id, row.id));
+          } else {
+            cleanedVisits.push(visit);
+          }
+        }
+        return cleanedVisits;
+      })(),
       auditLogs: auditRows
         .map((r) => r.payload as unknown as AuditLogEntry)
         .sort((a, b) => (b.horodatage || '').localeCompare(a.horodatage || '')),

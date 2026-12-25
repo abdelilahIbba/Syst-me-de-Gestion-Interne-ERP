@@ -1,4 +1,4 @@
-const CACHE_NAME = 'devnapp-erp-shell-v1';
+const CACHE_NAME = 'devnapp-erp-shell-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());
@@ -41,15 +41,19 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  // Never serve stale cached manifest responses when a proxy redirect occurred
+  if (url.pathname.endsWith('.webmanifest')) return;
+
   // Only cache same-origin static assets
-  const isStaticAsset = /\.(?:js|css|png|jpg|jpeg|svg|ico|webmanifest|woff2?)$/i.test(url.pathname);
+  const isStaticAsset = /\.(?:js|css|png|jpg|jpeg|svg|ico|woff2?)$/i.test(url.pathname);
   if (!isStaticAsset) return;
 
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
       return fetch(request).then((response) => {
-        if (response && response.ok && response.type === 'basic') {
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (response && response.ok && response.type === 'basic' && !contentType.includes('text/html')) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
         }
