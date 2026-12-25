@@ -14,23 +14,44 @@ import {
   Play,
   CheckCircle2,
   X,
+  Pencil,
+  Trash2,
 } from 'lucide-react';
 
 export const ContractsView: React.FC = () => {
-  const { contracts, clients, projects, addContract, runRecurringMaintenanceBilling, cancelPack, hasUserPermission } = useApp();
+  const {
+    contracts,
+    clients,
+    projects,
+    addContract,
+    updateContract,
+    deleteContract,
+    runRecurringMaintenanceBilling,
+    cancelPack,
+    hasUserPermission,
+  } = useApp();
   const { t } = useI18n();
 
   const canCancelPack = hasUserPermission('cancel_pack');
+  const canManageContracts = hasUserPermission('manage_contracts');
+  const showActionsColumn = canCancelPack || canManageContracts;
+
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [editingContract, setEditingContract] = useState<Contract | null>(null);
+  const [confirmDeleteContract, setConfirmDeleteContract] = useState<Contract | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [runningBilling, setRunningBilling] = useState(false);
   const [billingResult, setBillingResult] = useState<number | null>(null);
   const [cancelPackTarget, setCancelPackTarget] = useState<Contract | null>(null);
   const [cancelMotif, setCancelMotif] = useState('');
   const [cancelMessage, setCancelMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  const [formData, setFormData] = useState({
+  const buildEmptyForm = () => ({
     client_id: clients[0]?.id || '',
     project_id: projects[0]?.id || '',
-    type: 'complète' as const,
+    type: 'complète' as Contract['type'],
     date_debut: new Date().toISOString().split('T')[0],
     date_fin: new Date(Date.now() + 365 * 86400000).toISOString().split('T')[0],
     periodicite: 'mensuelle' as MaintenancePeriodicity,
@@ -40,8 +61,10 @@ export const ContractsView: React.FC = () => {
     prochaine_facturation: new Date().toISOString().split('T')[0],
     sla_description: 'Support téléphonique 6j/7, intervention garantie sous 4h',
     heures_incluses: 10,
-    statut: 'actif' as const,
+    statut: 'actif' as ContractStatus,
   });
+
+  const [formData, setFormData] = useState(buildEmptyForm);
 
   const translatePeriodicity = (p: MaintenancePeriodicity) => {
     if (p === 'mensuelle') return t('contracts.period.mensuelle');
@@ -54,17 +77,100 @@ export const ContractsView: React.FC = () => {
     return t('contracts.status.actif');
   };
 
-  const handleRunBilling = () => {
-    const count = runRecurringMaintenanceBilling();
-    setBillingResult(count);
-    setTimeout(() => setBillingResult(null), 5000);
+  const showBanner = (type: 'success' | 'error', text: string) => {
+    setCancelMessage({ type, text });
+    setTimeout(() => setCancelMessage(null), 5000);
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingContract(null);
+    setFormData(buildEmptyForm());
+    setModalError(null);
+    setIsNewModalOpen(true);
+  };
+
+  const openEditModal = (contract: Contract) => {
+    setEditingContract(contract);
+    setFormData({
+      client_id: contract.client_id,
+      project_id: contract.project_id,
+      type: contract.type,
+      date_debut: contract.date_debut,
+      date_fin: contract.date_fin,
+      periodicite: contract.periodicite,
+      montant_ht: contract.montant_ht,
+      renouvellement_auto: contract.renouvellement_auto,
+      preavis_jours: contract.preavis_jours,
+      prochaine_facturation: contract.prochaine_facturation,
+      sla_description: contract.sla_description,
+      heures_incluses: contract.heures_incluses,
+      statut: contract.statut,
+    });
+    setModalError(null);
+    setIsNewModalOpen(true);
+  };
+
+  const handleRunBilling = async () => {
+    if (runningBilling) return;
+    setRunningBilling(true);
+    try {
+      const res = await runRecurringMaintenanceBilling();
+      if (res.error) {
+        showBanner('error', res.error);
+      }
+      setBillingResult(res.count);
+      setTimeout(() => setBillingResult(null), 5000);
+    } finally {
+      setRunningBilling(false);
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.client_id || !formData.project_id) return;
-    addContract(formData);
-    setIsNewModalOpen(false);
+    if (!formData.client_id || saving) return;
+    setModalError(null);
+    setSaving(true);
+    try {
+      if (editingContract) {
+        const res = await updateContract(editingContract.id, formData);
+        if (!res.success) {
+          setModalError(res.error || 'Impossible de modifier ce contrat.');
+          return;
+        }
+        setIsNewModalOpen(false);
+        setEditingContract(null);
+        showBanner('success', `Contrat ${editingContract.numero_contrat} mis à jour.`);
+        return;
+      }
+
+      const res = await addContract(formData);
+      if (!res.success) {
+        setModalError(res.error || 'Impossible de créer ce contrat.');
+        return;
+      }
+      setIsNewModalOpen(false);
+      showBanner('success', `Contrat ${res.contract?.numero_contrat || ''} créé.`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteContract = async () => {
+    if (!confirmDeleteContract || deleting) return;
+    const target = confirmDeleteContract;
+    setDeleting(true);
+    try {
+      const res = await deleteContract(target.id);
+      if (!res.success) {
+        showBanner('error', res.error || 'Impossible de supprimer ce contrat.');
+        setConfirmDeleteContract(null);
+        return;
+      }
+      showBanner('success', `Contrat ${target.numero_contrat} supprimé.`);
+      setConfirmDeleteContract(null);
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -81,21 +187,26 @@ export const ContractsView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           {/* Recurring Billing Button (CL-6) */}
           <button
-            onClick={handleRunBilling}
-            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[13px] shadow-xs transition-all duration-150 active:scale-[0.96] min-h-[38px] whitespace-nowrap shrink-0"
+            type="button"
+            disabled={runningBilling}
+            onClick={() => void handleRunBilling()}
+            className="flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[13px] shadow-xs transition-all duration-150 active:scale-[0.96] min-h-[38px] whitespace-nowrap shrink-0 disabled:opacity-60"
             title={t('contracts.runBillingTooltip')}
           >
             <Play className="w-3.5 h-3.5 fill-current" />
             <span>{t('contracts.runBilling')}</span>
           </button>
 
-          <button
-            onClick={() => setIsNewModalOpen(true)}
-            className="ios-btn-primary flex items-center gap-1.5 px-4 py-2 text-xs min-h-[38px] whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{t('contracts.newBtn')}</span>
-          </button>
+          {canManageContracts && (
+            <button
+              type="button"
+              onClick={openCreateModal}
+              className="ios-btn-primary flex items-center gap-1.5 px-4 py-2 text-xs min-h-[38px] whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{t('contracts.newBtn')}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -184,18 +295,42 @@ export const ContractsView: React.FC = () => {
                     {alert.message}
                   </span>
 
-                  {canCancelPack && c.statut === 'actif' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setCancelPackTarget(c);
-                        setCancelMotif(t('contracts.cancelPackDesc', { num: c.numero_contrat }));
-                      }}
-                      className="px-3 py-1.5 text-[11px] font-semibold text-[#9F1239] bg-[#FCE8EC] hover:bg-[#F9D6DE] border border-[#F3BCC8] rounded-[12px] transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
-                    >
-                      {t('contracts.cancelPackBtn')}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {canManageContracts && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditModal(c)}
+                          title={t('common.edit')}
+                          aria-label={`${t('common.edit')} ${c.numero_contrat}`}
+                          className="ios-btn-secondary p-1.5 text-[#273B63] hover:text-[#0284C7]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteContract(c)}
+                          title={t('common.delete')}
+                          aria-label={`${t('common.delete')} ${c.numero_contrat}`}
+                          className="ios-btn-secondary p-1.5 text-[#546A8E] hover:text-[#9F1239] hover:border-[#F3BCC8]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                    {canCancelPack && c.statut === 'actif' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCancelPackTarget(c);
+                          setCancelMotif(t('contracts.cancelPackDesc', { num: c.numero_contrat }));
+                        }}
+                        className="px-3 py-1.5 text-[11px] font-semibold text-[#9F1239] bg-[#FCE8EC] hover:bg-[#F9D6DE] border border-[#F3BCC8] rounded-[12px] transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+                      >
+                        {t('contracts.cancelPackBtn')}
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -214,7 +349,7 @@ export const ContractsView: React.FC = () => {
                 <th className="py-3 px-3 text-start">{t('contracts.col.nextBilling')}</th>
                 <th className="py-3 px-3 text-start">{t('contracts.col.alert')}</th>
                 <th className="py-3 px-3 text-center">{t('common.status')}</th>
-                {canCancelPack && <th className="py-3 px-4 text-end">{t('common.actions')}</th>}
+                {showActionsColumn && <th className="py-3 px-4 text-end">{t('common.actions')}</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#DCE6F3]">
@@ -278,20 +413,44 @@ export const ContractsView: React.FC = () => {
                       </span>
                     </td>
 
-                    {canCancelPack && (
+                    {showActionsColumn && (
                       <td className="py-3 px-4 text-end whitespace-nowrap">
-                        {c.statut === 'actif' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCancelPackTarget(c);
-                              setCancelMotif(t('contracts.cancelPackDesc', { num: c.numero_contrat }));
-                            }}
-                            className="px-3 py-1.5 text-[11px] font-semibold text-[#9F1239] bg-[#FCE8EC] hover:bg-[#F9D6DE] border border-[#F3BCC8] rounded-[12px] transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
-                          >
-                            {t('contracts.cancelPackBtn')}
-                          </button>
-                        )}
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {canManageContracts && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(c)}
+                                title={t('common.edit')}
+                                aria-label={`${t('common.edit')} ${c.numero_contrat}`}
+                                className="ios-btn-secondary p-1.5 text-[#273B63] hover:text-[#0284C7]"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteContract(c)}
+                                title={t('common.delete')}
+                                aria-label={`${t('common.delete')} ${c.numero_contrat}`}
+                                className="ios-btn-secondary p-1.5 text-[#546A8E] hover:text-[#9F1239] hover:border-[#F3BCC8]"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                          {canCancelPack && c.statut === 'actif' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCancelPackTarget(c);
+                                setCancelMotif(t('contracts.cancelPackDesc', { num: c.numero_contrat }));
+                              }}
+                              className="px-3 py-1.5 text-[11px] font-semibold text-[#9F1239] bg-[#FCE8EC] hover:bg-[#F9D6DE] border border-[#F3BCC8] rounded-[12px] transition-all duration-150 active:scale-[0.96] whitespace-nowrap"
+                            >
+                              {t('contracts.cancelPackBtn')}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -308,16 +467,31 @@ export const ContractsView: React.FC = () => {
           <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
             <div className="flex items-center justify-between border-b border-[#DCE6F3] pb-3">
-              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">{t('contracts.modalNewTitle')}</h3>
+              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">
+                {editingContract ? `Modifier — ${editingContract.numero_contrat}` : t('contracts.modalNewTitle')}
+              </h3>
               <button
-                onClick={() => setIsNewModalOpen(false)}
+                type="button"
+                onClick={() => {
+                  setIsNewModalOpen(false);
+                  setEditingContract(null);
+                  setModalError(null);
+                }}
+                aria-label={t('common.close')}
                 className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] flex items-center justify-center text-[#546A8E] hover:text-[#0D1B38] transition-all active:scale-[0.93]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="space-y-3.5 text-xs">
+            {modalError && (
+              <div role="alert" className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] text-xs rounded-[14px] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{modalError}</span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleCreate(e)} className="space-y-3.5 text-xs">
               <div>
                 <label className="block text-[#273B63] mb-1 font-semibold">{t('projects.field.client')}</label>
                 <select
@@ -427,16 +601,21 @@ export const ContractsView: React.FC = () => {
               <div className="pt-3 border-t border-[#DCE6F3] flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsNewModalOpen(false)}
+                  onClick={() => {
+                    setIsNewModalOpen(false);
+                    setEditingContract(null);
+                    setModalError(null);
+                  }}
                   className="ios-btn-secondary px-4 py-2 min-h-[38px]"
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="ios-btn-primary px-4 py-2 min-h-[38px]"
+                  disabled={saving}
+                  className="ios-btn-primary px-4 py-2 min-h-[38px] disabled:opacity-60"
                 >
-                  {t('contracts.createBtn')}
+                  {saving ? '...' : editingContract ? t('common.update') : t('contracts.createBtn')}
                 </button>
               </div>
             </form>
@@ -508,6 +687,39 @@ export const ContractsView: React.FC = () => {
                 className="px-4 py-2 min-h-[38px] bg-[#C81E4A] hover:bg-[#9F1239] text-[#F4F8FD] rounded-[13px] font-semibold transition-all duration-150 active:scale-[0.96]"
               >
                 {t('contracts.confirmCancelPack')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm Delete Contract */}
+      {confirmDeleteContract && (
+        <div className="ios-sheet-backdrop fixed inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-sm w-full p-5 sm:p-6 space-y-4">
+            <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
+            <div className="flex items-center gap-2.5 text-[#9F1239]">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h4 className="text-sm font-bold">Supprimer le contrat</h4>
+            </div>
+            <p className="text-xs text-[#3C5073] leading-relaxed">
+              Voulez-vous vraiment supprimer « {confirmDeleteContract.numero_contrat} » ? Les contrats liés à des factures ou visites ne peuvent pas être supprimés (utilisez « Annuler le pack »).
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#DCE6F3] text-xs">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteContract(null)}
+                className="ios-btn-secondary px-3.5 py-2"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDeleteContract()}
+                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96] disabled:opacity-60"
+              >
+                {deleting ? '...' : t('common.delete')}
               </button>
             </div>
           </div>

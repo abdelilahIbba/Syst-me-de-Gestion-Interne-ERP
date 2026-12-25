@@ -100,6 +100,7 @@ export const DailyReportView: React.FC = () => {
 
   const [submitSuccess, setSubmitSuccess] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const activeRoleObj = roles.find((r) => r.key === currentUser.role);
   const roleLabel = tRole(currentUser.role, activeRoleObj?.name || currentUser.role);
@@ -190,8 +191,9 @@ export const DailyReportView: React.FC = () => {
     setTasks(newTasks);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setValidationError(null);
 
     // DP-2: Work performed is required if site visit
@@ -200,45 +202,59 @@ export const DailyReportView: React.FC = () => {
       return;
     }
 
-    const savedRep = saveDailyReport({
-      employee_id: currentUser.employee_id,
-      date,
-      lieu: hasSiteVisit ? 'chez client' : lieu,
-      blocages,
-      plan_demain: planDemain,
-      statut: 'soumis',
-      tasks: tasks.map((taskItem, i) => ({
-        ...taskItem,
-        id: `TSK-${Date.now().toString().slice(-4)}-${i}`,
-        report_id: '',
-      })),
-    });
-
-    if (hasSiteVisit) {
-      saveSiteVisit({
-        report_id: savedRep.id,
+    setSubmitting(true);
+    try {
+      const savedRep = await saveDailyReport({
         employee_id: currentUser.employee_id,
-        client_id: visitData.client_id,
-        project_id: visitData.project_id,
-        contract_id: visitData.contract_id,
         date,
-        motif: visitData.motif,
-        heure_depart: visitData.heure_depart,
-        heure_arrivee: visitData.heure_arrivee,
-        heure_retour: visitData.heure_retour,
-        travail_effectue: visitData.travail_effectue,
-        resultat: visitData.resultat,
-        problemes: visitData.problemes,
-        materiel_utilise: visitData.materiel_utilise,
-        facturable: visitData.facturable,
-        montant_facturable: visitData.montant_facturable,
-        signature_client_url: signatureSaved || undefined,
-        expenses: visitData.expenses,
+        lieu: hasSiteVisit ? 'chez client' : lieu,
+        blocages,
+        plan_demain: planDemain,
+        statut: 'soumis',
+        tasks: tasks.map((taskItem, i) => ({
+          ...taskItem,
+          id: `TSK-${Date.now().toString().slice(-4)}-${i}`,
+          report_id: '',
+        })),
       });
-    }
 
-    setSubmitSuccess(true);
-    setTimeout(() => setSubmitSuccess(false), 5000);
+      if (!savedRep.success || !savedRep.report) {
+        setValidationError(savedRep.error || 'Échec de l’enregistrement du rapport journalier.');
+        return;
+      }
+
+      if (hasSiteVisit) {
+        const savedVisit = await saveSiteVisit({
+          report_id: savedRep.report.id,
+          employee_id: currentUser.employee_id,
+          client_id: visitData.client_id,
+          project_id: visitData.project_id,
+          contract_id: visitData.contract_id,
+          date,
+          motif: visitData.motif,
+          heure_depart: visitData.heure_depart,
+          heure_arrivee: visitData.heure_arrivee,
+          heure_retour: visitData.heure_retour,
+          travail_effectue: visitData.travail_effectue,
+          resultat: visitData.resultat,
+          problemes: visitData.problemes,
+          materiel_utilise: visitData.materiel_utilise,
+          facturable: visitData.facturable,
+          montant_facturable: visitData.montant_facturable,
+          signature_client_url: signatureSaved || undefined,
+          expenses: visitData.expenses,
+        });
+        if (!savedVisit.success) {
+          setValidationError(savedVisit.error || 'Échec de l’enregistrement de la visite terrain.');
+          return;
+        }
+      }
+
+      setSubmitSuccess(true);
+      setTimeout(() => setSubmitSuccess(false), 5000);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -612,7 +628,8 @@ export const DailyReportView: React.FC = () => {
         <div className="flex justify-end pt-2">
           <button
             type="submit"
-            className="ios-btn-primary w-full sm:w-auto px-6 py-2.5 text-xs min-h-[42px]"
+            disabled={submitting}
+            className="ios-btn-primary w-full sm:w-auto px-6 py-2.5 text-xs min-h-[42px] disabled:opacity-60"
           >
             {t('daily.submitBtn')}
           </button>

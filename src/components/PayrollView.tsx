@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Payroll, PayrollStatus } from '../types';
@@ -42,6 +42,8 @@ export const PayrollView: React.FC = () => {
     expenses,
     dailyReports,
     settings,
+    payrollTotals,
+    queryList,
     generateMonthlyPayroll,
     updatePayroll,
     validatePayroll,
@@ -75,6 +77,48 @@ export const PayrollView: React.FC = () => {
   });
   const [feedback, setFeedback] = useState<BannerFeedback>(null);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [serverTotals, setServerTotals] = useState<{
+    count: number;
+    salaire_brut: number;
+    cnss_salarie: number;
+    amo: number;
+    ir: number;
+    net_a_payer: number;
+  } | null>(null);
+  const [serverMonthPayrolls, setServerMonthPayrolls] = useState<Payroll[] | null>(null);
+
+  const canManagePayroll = hasUserPermission('manage_payroll');
+
+  const refreshSelectedMonth = async (monthStr: string) => {
+    const res = await queryList<Payroll>('/api/payrolls', { mois: monthStr });
+    if (res.ok) {
+      setServerMonthPayrolls(res.data);
+      if (res.totals) {
+        setServerTotals(res.totals);
+      }
+    } else if (res.error) {
+      setFeedback({ type: 'error', message: res.error });
+    }
+  };
+
+  useEffect(() => {
+    if (!canManagePayroll) return;
+    let cancelled = false;
+    void (async () => {
+      const res = await queryList<Payroll>('/api/payrolls', { mois: selectedMonth });
+      if (cancelled) return;
+      if (res.ok) {
+        setServerMonthPayrolls(res.data);
+        setServerTotals(res.totals || null);
+      } else if (res.error) {
+        setFeedback({ type: 'error', message: res.error });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMonth, canManagePayroll, payrolls.length]);
 
   const role = currentUser.role;
   const activeRoleObj = roles.find((r) => r.key === role);
@@ -110,13 +154,24 @@ export const PayrollView: React.FC = () => {
     return `${tMonth(monthCode)} ${year}`;
   };
 
-  const monthPayrolls = payrolls.filter((p) => p.mois === selectedMonth);
+  const monthPayrolls = serverMonthPayrolls ?? payrolls.filter((p) => p.mois === selectedMonth);
+  const activeTotals = isComptable ? (serverTotals || payrollTotals) : null;
 
-  const totalBrut = monthPayrolls.reduce((sum, p) => sum + p.salaire_brut, 0);
-  const totalCnss = monthPayrolls.reduce((sum, p) => sum + p.cnss_salarie, 0);
-  const totalAmo = monthPayrolls.reduce((sum, p) => sum + p.amo, 0);
-  const totalIr = monthPayrolls.reduce((sum, p) => sum + p.ir, 0);
-  const totalNet = monthPayrolls.reduce((sum, p) => sum + p.net_a_payer, 0);
+  const totalBrut = activeTotals
+    ? activeTotals.salaire_brut
+    : monthPayrolls.reduce((sum, p) => sum + p.salaire_brut, 0);
+  const totalCnss = activeTotals
+    ? activeTotals.cnss_salarie
+    : monthPayrolls.reduce((sum, p) => sum + p.cnss_salarie, 0);
+  const totalAmo = activeTotals
+    ? activeTotals.amo
+    : monthPayrolls.reduce((sum, p) => sum + p.amo, 0);
+  const totalIr = activeTotals
+    ? activeTotals.ir
+    : monthPayrolls.reduce((sum, p) => sum + p.ir, 0);
+  const totalNet = activeTotals
+    ? activeTotals.net_a_payer
+    : monthPayrolls.reduce((sum, p) => sum + p.net_a_payer, 0);
 
   const allValidated = monthPayrolls.length > 0 && monthPayrolls.every((p) => p.statut !== 'brouillon');
 
@@ -155,21 +210,77 @@ export const PayrollView: React.FC = () => {
     }
   };
 
-  const handleGenerate = () => {
-    const summary = generateMonthlyPayroll(selectedMonth);
-    showFeedback({
-      type: 'success',
-      message: t('payroll.generateSummary', {
-        month: selectedMonth,
-        created: summary.created,
-        updated: summary.updated,
-        preserved: summary.preserved,
-      }),
-    });
+  const handleGenerate = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const summary = await generateMonthlyPayroll(selectedMonth);
+      if (!summary.success) {
+        showFeedback({ type: 'error', message: summary.error || 'Échec de génération de la paie.' });
+        return;
+      }
+      await refreshSelectedMonth(selectedMonth);
+      showFeedback({
+        type: 'success',
+        message: t('payroll.generateSummary', {
+          month: selectedMonth,
+          created: summary.created,
+          updated: summary.updated,
+          preserved: summary.preserved,
+        }),
+      });
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleValidateAll = () => {
-    monthPayrolls.filter((p) => p.statut === 'brouillon').forEach((p) => validatePayroll(p.id));
+  const handleValidateOne = async (payrollId: string) => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await validatePayroll(payrollId);
+      if (!res.success) {
+        showFeedback({ type: 'error', message: res.error || 'Échec de validation du bulletin.' });
+        return;
+      }
+      await refreshSelectedMonth(selectedMonth);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleMarkPaidOne = async (payrollId: string) => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const res = await markPayrollPaid(payrollId);
+      if (!res.success) {
+        showFeedback({ type: 'error', message: res.error || 'Échec du marquage en payé.' });
+        return;
+      }
+      await refreshSelectedMonth(selectedMonth);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleValidateAll = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    try {
+      const drafts = monthPayrolls.filter((p) => p.statut === 'brouillon');
+      for (const p of drafts) {
+        const res = await validatePayroll(p.id);
+        if (!res.success) {
+          showFeedback({ type: 'error', message: res.error || 'Échec de validation du bulletin.' });
+          await refreshSelectedMonth(selectedMonth);
+          return;
+        }
+      }
+      await refreshSelectedMonth(selectedMonth);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const openVariablesEditor = (payroll: Payroll) => {
@@ -234,35 +345,42 @@ export const PayrollView: React.FC = () => {
 
   const previewOverDeducted = livePreview ? previewDeductionsTotal > livePreview.salaireBrut : false;
 
-  const handleSaveVariables = (e: React.FormEvent) => {
+  const handleSaveVariables = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingPayroll) return;
+    if (!editingPayroll || submitting) return;
 
-    const result = updatePayroll(editingPayroll.id, {
-      primes: parseAmount(editForm.primes),
-      heures_sup: parseAmount(editForm.heures_sup),
-      indemnites_deplacement: parseAmount(editForm.indemnites_deplacement),
-      avances: parseAmount(editForm.avances),
-      autres_retenues: parseAmount(editForm.autres_retenues),
-    });
+    setSubmitting(true);
+    try {
+      const result = await updatePayroll(editingPayroll.id, {
+        primes: parseAmount(editForm.primes),
+        heures_sup: parseAmount(editForm.heures_sup),
+        indemnites_deplacement: parseAmount(editForm.indemnites_deplacement),
+        avances: parseAmount(editForm.avances),
+        autres_retenues: parseAmount(editForm.autres_retenues),
+      });
 
-    if (!result.success || !result.payroll) {
-      showFeedback({ type: 'error', message: result.error || t('payroll.editLockedError') });
-      return;
+      if (!result.success || !result.payroll) {
+        showFeedback({ type: 'error', message: result.error || t('payroll.editLockedError') });
+        return;
+      }
+
+      await refreshSelectedMonth(selectedMonth);
+
+      const empName = editingEmployee
+        ? `${editingEmployee.prenom} ${editingEmployee.nom}`
+        : editingPayroll.employee_id;
+
+      showFeedback({
+        type: 'success',
+        message: t('payroll.saveSuccess', {
+          name: empName,
+          net: formatDH(result.payroll.net_a_payer),
+        }),
+      });
+      setEditingPayroll(null);
+    } finally {
+      setSubmitting(false);
     }
-
-    const empName = editingEmployee
-      ? `${editingEmployee.prenom} ${editingEmployee.nom}`
-      : editingPayroll.employee_id;
-
-    showFeedback({
-      type: 'success',
-      message: t('payroll.saveSuccess', {
-        name: empName,
-        net: formatDH(result.payroll.net_a_payer),
-      }),
-    });
-    setEditingPayroll(null);
   };
 
   const handleDownloadSlipPDF = async (payroll: Payroll) => {
@@ -340,8 +458,9 @@ export const PayrollView: React.FC = () => {
           {!isComptable && (
             <button
               type="button"
-              onClick={handleGenerate}
-              className="flex items-center gap-1.5 px-4 py-2 min-h-[38px] text-xs ios-btn-primary whitespace-nowrap shrink-0"
+              disabled={submitting}
+              onClick={() => void handleGenerate()}
+              className="flex items-center gap-1.5 px-4 py-2 min-h-[38px] text-xs ios-btn-primary whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               <Sparkles className="w-3.5 h-3.5" />
               <span>{t('payroll.generateBtn', { month: selectedMonth })}</span>
@@ -409,8 +528,9 @@ export const PayrollView: React.FC = () => {
           </div>
           <button
             type="button"
-            onClick={handleValidateAll}
-            className="px-4 py-2 sm:py-1.5 min-h-[36px] text-xs ios-btn-primary shrink-0 whitespace-nowrap w-full sm:w-auto text-center"
+            disabled={submitting}
+            onClick={() => void handleValidateAll()}
+            className="px-4 py-2 sm:py-1.5 min-h-[36px] text-xs ios-btn-primary shrink-0 whitespace-nowrap w-full sm:w-auto text-center disabled:opacity-60"
           >
             {t('payroll.validateAll')}
           </button>
@@ -505,8 +625,9 @@ export const PayrollView: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() => validatePayroll(payroll.id)}
-                            className="px-3 py-1.5 text-[11px] ios-btn-tinted rounded-[10px] whitespace-nowrap"
+                            disabled={submitting}
+                            onClick={() => void handleValidateOne(payroll.id)}
+                            className="px-3 py-1.5 text-[11px] ios-btn-tinted rounded-[10px] whitespace-nowrap disabled:opacity-60"
                           >
                             {t('payroll.validateSlip')}
                           </button>
@@ -515,8 +636,9 @@ export const PayrollView: React.FC = () => {
                       {payroll.statut === 'validée' && (
                         <button
                           type="button"
-                          onClick={() => markPayrollPaid(payroll.id)}
-                          className="px-3 py-1.5 text-[11px] font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[10px] active:scale-[0.96] transition-all whitespace-nowrap"
+                          disabled={submitting}
+                          onClick={() => void handleMarkPaidOne(payroll.id)}
+                          className="px-3 py-1.5 text-[11px] font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[10px] active:scale-[0.96] transition-all whitespace-nowrap disabled:opacity-60"
                         >
                           {t('payroll.markPaid')}
                         </button>
@@ -639,8 +761,9 @@ export const PayrollView: React.FC = () => {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => validatePayroll(payroll.id)}
-                                  className="px-2.5 py-1 text-[11px] ios-btn-tinted rounded-[10px] whitespace-nowrap"
+                                  disabled={submitting}
+                                  onClick={() => void handleValidateOne(payroll.id)}
+                                  className="px-2.5 py-1 text-[11px] ios-btn-tinted rounded-[10px] whitespace-nowrap disabled:opacity-60"
                                 >
                                   {t('payroll.validateSlip')}
                                 </button>
@@ -650,8 +773,9 @@ export const PayrollView: React.FC = () => {
                             {payroll.statut === 'validée' && (
                               <button
                                 type="button"
-                                onClick={() => markPayrollPaid(payroll.id)}
-                                className="px-2.5 py-1 text-[11px] font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[10px] active:scale-[0.96] transition-all whitespace-nowrap"
+                                disabled={submitting}
+                                onClick={() => void handleMarkPaidOne(payroll.id)}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-[#0E6245] bg-[#DCF4E8] hover:bg-[#CDEEDB] border border-[#A7DFC3] rounded-[10px] active:scale-[0.96] transition-all whitespace-nowrap disabled:opacity-60"
                               >
                                 {t('payroll.markPaid')}
                               </button>

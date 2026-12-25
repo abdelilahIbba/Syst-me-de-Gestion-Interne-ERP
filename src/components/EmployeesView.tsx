@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Employee, ContractType, EmployeeStatus } from '../types';
@@ -60,6 +60,7 @@ export const EmployeesView: React.FC = () => {
     reactivateEmployee,
     deleteEmployee,
     refreshAuthData,
+    queryList,
     isRefreshing,
   } = useApp();
   const { t } = useI18n();
@@ -68,6 +69,7 @@ export const EmployeesView: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterDepartement, setFilterDepartement] = useState('all');
   const [filterStatut, setFilterStatut] = useState('all');
+  const [serverFilteredEmployees, setServerFilteredEmployees] = useState<Employee[] | null>(null);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string | null>(null);
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -115,17 +117,33 @@ export const EmployeesView: React.FC = () => {
     return days >= 0 && days <= 30;
   };
 
-  const filteredEmployees = employees.filter((emp) => {
-    const term = searchTerm.toLowerCase();
-    const matchesSearch =
-      emp.nom.toLowerCase().includes(term) ||
-      emp.prenom.toLowerCase().includes(term) ||
-      (emp.matricule || '').toLowerCase().includes(term) ||
-      (emp.poste || '').toLowerCase().includes(term);
-    const matchesDept = filterDepartement === 'all' || emp.departement === filterDepartement;
-    const matchesStatut = filterStatut === 'all' || emp.statut === filterStatut;
-    return matchesSearch && matchesDept && matchesStatut;
-  });
+  useEffect(() => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed && filterDepartement === 'all' && filterStatut === 'all') {
+      setServerFilteredEmployees(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const res = await queryList<Employee>('/api/employees', {
+          search: trimmed,
+          departement: filterDepartement,
+          statut: filterStatut,
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          setServerFilteredEmployees(res.data);
+        }
+      })();
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchTerm, filterDepartement, filterStatut, employees]);
+
+  const filteredEmployees = serverFilteredEmployees ?? employees;
 
   const handleSelectEmployee = (emp: Employee) => {
     setSelectedEmployeeId(emp.id);

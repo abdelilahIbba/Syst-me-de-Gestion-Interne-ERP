@@ -17,9 +17,35 @@ import {
   findRole,
   normalizeRoleKey,
 } from './src/utils/rbac.ts';
-import { canDeleteClientSafely } from './src/utils/clientDelete.ts';
-import { sanitizeForSheet } from './src/utils/calculations.ts';
-import { AccessRequest, AuditLogEntry, Role, User, PermissionKey, Client } from './src/types/index.ts';
+import {
+  canDeleteClientSafely,
+  canDeleteContractSafely,
+  canDeleteProjectSafely,
+} from './src/utils/clientDelete.ts';
+import {
+  buildMonthlyPayrollBatch,
+  recalculatePayrollRecord,
+  round2,
+  sanitizeForSheet,
+} from './src/utils/calculations.ts';
+import { upsertGroupAttendanceBatch } from './src/utils/attendance.ts';
+import type { GroupAttendanceEntry } from './src/utils/attendance.ts';
+import {
+  AccessRequest,
+  AttendanceRecord,
+  AuditLogEntry,
+  Client,
+  Contract,
+  DailyReport,
+  Employee,
+  Expense,
+  Payroll,
+  PermissionKey,
+  Project,
+  Role,
+  SiteVisit,
+  User,
+} from './src/types/index.ts';
 import {
   COLLECTION_WRITE_PERMISSIONS,
   ErpBusinessState,
@@ -38,6 +64,38 @@ import {
   loadDatabaseFromPostgres,
   saveDatabaseToPostgres,
 } from './server/postgresStore.ts';
+import {
+  listClientsFromDb,
+  getClientByIdFromDb,
+  findDuplicateClientInDb,
+  createClientWithAuditInDb,
+  createClientsBatchWithAuditInDb,
+  updateClientWithAuditInDb,
+  deleteClientWithAuditInDb,
+  countClientDependenciesInDb,
+} from './server/repositories/clientsRepo.ts';
+import {
+  listEmployeesFromDb,
+  listPayrollsFromDb,
+  getPayrollByIdFromDb,
+  upsertPayrollWithAuditInDb,
+  upsertPayrollsBatchWithAuditInDb,
+  validatePayrollWithExpenseAndAuditInDb,
+  deletePayrollWithAuditInDb,
+  listDailyReportsFromDb,
+  getDailyReportByIdFromDb,
+  upsertDailyReportWithAuditInDb,
+  deleteDailyReportWithAuditInDb,
+  listAttendanceFromDb,
+  upsertAttendanceWithAuditInDb,
+  upsertAttendanceBatchWithAuditInDb,
+  deleteAttendanceWithAuditInDb,
+  listSiteVisitsFromDb,
+  getSiteVisitByIdFromDb,
+  upsertSiteVisitWithAuditInDb,
+  validateSiteVisitWithExpensesAndAuditInDb,
+  deleteSiteVisitWithAuditInDb,
+} from './server/repositories/hrTerrainRepo.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
@@ -331,6 +389,40 @@ async function persistOrRespondError(res: Response, rollback?: () => void): Prom
   }
 }
 
+async function runDrizzleMutationOrRespondError(
+  res: Response,
+  pgWork: () => Promise<void>,
+  rollback?: () => void
+): Promise<boolean> {
+  if (persistOverride || !usePostgres) {
+    return persistOrRespondError(res, rollback);
+  }
+  const previousUpdatedAt = db.updatedAt;
+  db.updatedAt = new Date().toISOString();
+  const writeTask = pgWriteQueue.then(() => pgWork());
+  pgWriteQueue = writeTask.catch(() => undefined);
+  try {
+    await writeTask;
+    return true;
+  } catch (err) {
+    db.updatedAt = previousUpdatedAt;
+    if (rollback) rollback();
+    console.error(`[DEVNAPP Server] Targeted Drizzle mutation failed: ${sanitizeServerErrorName(err)}`);
+    res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    return false;
+  }
+}
+
+function canMutateClient(user: { role: string; employee_id?: string }, client: Client): boolean {
+  const roleKey = String(user.role || '').toLowerCase();
+  if (roleKey === 'super_admin' || roleKey === 'admin') return true;
+  if (roleKey === 'commercial') {
+    if (!client.commercial_id || !client.commercial_id.trim()) return true;
+    return Boolean(user.employee_id) && client.commercial_id === user.employee_id;
+  }
+  return true;
+}
+
 export function getStorePath(): string {
   return currentStorePath;
 }
@@ -499,7 +591,7 @@ function appendServerAudit(
   ancien: Record<string, unknown> | null,
   nouveau: Record<string, unknown> | null,
   ip: string
-) {
+): AuditLogEntry {
   const entry: AuditLogEntry = {
     id: generateNextId('LOG'),
     horodatage: new Date().toISOString().replace('T', ' ').slice(0, 19),
@@ -513,6 +605,7 @@ function appendServerAudit(
     ip: ip || 'server',
   };
   db.auditLogs = [entry, ...db.auditLogs].slice(0, PAYLOAD_LIMIT_CONFIG.maxAuditLogsStored);
+  return entry;
 }
 
 function sanitizePermissions(input: unknown): PermissionKey[] | null {
@@ -1310,7 +1403,31 @@ export async function createExpressApp() {
   });
 
   // --- BUSINESS REST ENDPOINTS ---
-  // Clients
+  // Clients (backed by targeted Drizzle queries when PostgreSQL is configured)
+  const hasFullClientAccess = (roleKey: string): boolean =>
+    [
+      'manage_clients',
+      'manage_projects',
+      'manage_contracts',
+      'manage_invoices',
+      'manage_quotes',
+      'manage_reminders',
+    ].some((p) => hasPermission(roleKey, p as PermissionKey, db.roles));
+
+  const scrubClientIfNeeded = (c: Client, fullAccess: boolean): Client =>
+    fullAccess
+      ? c
+      : {
+          ...c,
+          ice: '',
+          if: '',
+          rc: '',
+          email: '',
+          telephone: '',
+          adresse: '',
+          notes: '',
+        };
+
   app.get(
     '/api/clients',
     enforcePermission(
@@ -1322,28 +1439,41 @@ export async function createExpressApp() {
       'manage_reminders',
       'manage_site_visits'
     ),
-    (req, res) => {
+    async (req, res) => {
       const auth = (req as AuthenticatedRequest).auth!;
-      const fullAccess = [
-        'manage_clients',
-        'manage_projects',
-        'manage_contracts',
-        'manage_invoices',
-        'manage_quotes',
-        'manage_reminders',
-      ].some((p) => hasPermission(auth.user.role, p as PermissionKey, db.roles));
-      const rows = fullAccess
-        ? db.clients
-        : db.clients.map((c) => ({
-            ...c,
-            ice: '',
-            if: '',
-            rc: '',
-            email: '',
-            telephone: '',
-            adresse: '',
-            notes: '',
-          }));
+      const fullAccess = hasFullClientAccess(auth.user.role);
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+      const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+
+      let sourceRows: Client[];
+      try {
+        if (usePostgres && !persistOverride) {
+          sourceRows = await listClientsFromDb({
+            search: search || undefined,
+            statut: statut || undefined,
+          });
+          if (!search && (!statut || statut === 'all')) {
+            db.clients = sourceRows;
+          }
+        } else {
+          sourceRows = db.clients.filter((c) => {
+            const matchStatut = !statut || statut === 'all' || c.statut === statut;
+            const term = search.toLowerCase();
+            const matchSearch =
+              !term ||
+              c.raison_sociale.toLowerCase().includes(term) ||
+              c.code_client.toLowerCase().includes(term) ||
+              c.ice.toLowerCase().includes(term) ||
+              c.ville.toLowerCase().includes(term);
+            return matchStatut && matchSearch;
+          });
+        }
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to list clients: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+      }
+
+      const rows = sourceRows.map((c) => scrubClientIfNeeded(c, fullAccess));
       const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
       if (!page.valid) return res.status(400).json({ success: false, error: page.error });
       return res.json(
@@ -1354,7 +1484,39 @@ export async function createExpressApp() {
     }
   );
 
+  app.get(
+    '/api/clients/:id',
+    enforcePermission(
+      'manage_clients',
+      'manage_projects',
+      'manage_contracts',
+      'manage_invoices',
+      'manage_quotes',
+      'manage_reminders',
+      'manage_site_visits'
+    ),
+    async (req, res) => {
+      const auth = (req as AuthenticatedRequest).auth!;
+      const clientId = req.params.id;
+      let target: Client | null = null;
+      try {
+        target =
+          usePostgres && !persistOverride
+            ? await getClientByIdFromDb(clientId)
+            : db.clients.find((c) => c.id === clientId) || null;
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to load client: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+      }
+      if (!target) {
+        return res.status(404).json({ success: false, error: 'Client introuvable.' });
+      }
+      return res.json({ success: true, data: scrubClientIfNeeded(target, hasFullClientAccess(auth.user.role)) });
+    }
+  );
+
   app.post('/api/clients', enforcePermission('manage_clients'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateClientFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
@@ -1363,11 +1525,22 @@ export async function createExpressApp() {
       return res.status(400).json({ success: false, error: 'La raison sociale est obligatoire.' });
     }
     const ice = typeof body.ice === 'string' ? body.ice.trim() : '';
-    const duplicate = db.clients.find(
-      (c) =>
-        c.raison_sociale.toLowerCase() === raisonSociale.toLowerCase() ||
-        (ice !== '' && c.ice.trim() === ice)
-    );
+    const meaningfulIce = ice && ice !== '000000000000000' ? ice : '';
+
+    let duplicate: Client | null = null;
+    try {
+      duplicate =
+        usePostgres && !persistOverride
+          ? await findDuplicateClientInDb(raisonSociale, meaningfulIce)
+          : db.clients.find(
+              (c) =>
+                c.raison_sociale.trim().toLowerCase() === raisonSociale.toLowerCase() ||
+                (meaningfulIce !== '' && c.ice.trim() === meaningfulIce)
+            ) || null;
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Duplicate client check failed: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
     if (duplicate) {
       return res.status(400).json({
         success: false,
@@ -1376,53 +1549,233 @@ export async function createExpressApp() {
     }
 
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
-    if (requestedId && db.clients.some((c) => c.id === requestedId)) {
-      return res.status(409).json({ success: false, error: 'Un client avec cet identifiant existe déjà.' });
+    if (requestedId) {
+      const idExists =
+        usePostgres && !persistOverride
+          ? Boolean(await getClientByIdFromDb(requestedId))
+          : db.clients.some((c) => c.id === requestedId);
+      if (idExists) {
+        return res.status(409).json({ success: false, error: 'Un client avec cet identifiant existe déjà.' });
+      }
     }
     const id = requestedId || generateNextId('CLI', db.clients.map((c) => c.id));
-    const nextCode =
+    const existingCodes = new Set(db.clients.map((c) => c.code_client));
+    const slug = raisonSociale.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'CLIENT';
+    let nextCode =
       typeof body.code_client === 'string' && body.code_client.trim()
         ? body.code_client.trim()
-        : `CLI-${String(db.clients.length + 1).padStart(3, '0')}`;
+        : `CLI-${slug}`;
+    if (existingCodes.has(nextCode)) {
+      let suffix = 1;
+      while (existingCodes.has(`${nextCode}-${String(suffix).padStart(2, '0')}`)) suffix++;
+      nextCode = `${nextCode}-${String(suffix).padStart(2, '0')}`;
+    }
+
+    const requestedCommercialId = typeof body.commercial_id === 'string' ? body.commercial_id.trim() : '';
+    const assignedCommercialId =
+      auth.user.role === 'commercial' && auth.user.employee_id
+        ? requestedCommercialId || auth.user.employee_id
+        : requestedCommercialId;
 
     const newClient: Client = {
       id,
       code_client: nextCode,
-      raison_sociale: raisonSociale,
+      raison_sociale: sanitizeForSheet(raisonSociale),
       type: (body.type as Client['type']) || 'société',
       ice,
       if: typeof body.if === 'string' ? body.if.trim() : '',
       rc: typeof body.rc === 'string' ? body.rc.trim() : '',
-      contact_nom: typeof body.contact_nom === 'string' ? body.contact_nom.trim() : '',
-      contact_fonction: typeof body.contact_fonction === 'string' ? body.contact_fonction.trim() : '',
+      contact_nom: typeof body.contact_nom === 'string' ? sanitizeForSheet(body.contact_nom.trim()) : '',
+      contact_fonction: typeof body.contact_fonction === 'string' ? sanitizeForSheet(body.contact_fonction.trim()) : '',
       telephone: typeof body.telephone === 'string' ? body.telephone.trim() : '',
-      email: typeof body.email === 'string' ? body.email.trim() : '',
-      adresse: typeof body.adresse === 'string' ? body.adresse.trim() : '',
-      ville: typeof body.ville === 'string' && body.ville.trim() ? body.ville.trim() : 'Casablanca',
+      email: typeof body.email === 'string' ? body.email.trim().toLowerCase() : '',
+      adresse: typeof body.adresse === 'string' ? sanitizeForSheet(body.adresse.trim()) : '',
+      ville: typeof body.ville === 'string' && body.ville.trim() ? sanitizeForSheet(body.ville.trim()) : 'Casablanca',
       statut: (body.statut as Client['statut']) || 'actif',
-      commercial_id: typeof body.commercial_id === 'string' ? body.commercial_id.trim() : '',
+      commercial_id: assignedCommercialId,
       date_creation: typeof body.date_creation === 'string' && body.date_creation.trim() ? body.date_creation.trim() : new Date().toISOString().split('T')[0],
-      notes: typeof body.notes === 'string' ? body.notes.trim() : '',
+      notes: typeof body.notes === 'string' ? sanitizeForSheet(body.notes.trim()) : '',
     };
 
-    db.clients.unshift(newClient);
-    const saved = await persistOrRespondError(res, () => {
-      db.clients = db.clients.filter((c) => c.id !== newClient.id);
-    });
+    const prevClients = db.clients;
+    const prevAuditLogs = db.auditLogs;
+    db.clients = [newClient, ...prevClients];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Clients',
+      newClient.id,
+      null,
+      { id: newClient.id, code_client: newClient.code_client, raison_sociale: newClient.raison_sociale, ice: newClient.ice },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      async () => {
+        await createClientWithAuditInDb(newClient, auditEntry);
+      },
+      () => {
+        db.clients = prevClients;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: newClient });
   });
 
+  app.post('/api/clients/import', enforcePermission('manage_clients'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const rawItems = (req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>).items : null);
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ success: false, error: 'Aucun client à importer.' });
+    }
+    if (rawItems.length > 500) {
+      return res.status(400).json({ success: false, error: 'Maximum 500 clients par import.' });
+    }
+
+    let currentClients = db.clients;
+    if (usePostgres && !persistOverride) {
+      try {
+        currentClients = await listClientsFromDb();
+        db.clients = currentClients;
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to read clients before import: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+      }
+    }
+
+    const existingNames = new Set(currentClients.map((c) => c.raison_sociale.trim().toLowerCase()));
+    const existingIces = new Set(
+      currentClients.map((c) => c.ice.trim()).filter((ice) => Boolean(ice) && ice !== '000000000000000')
+    );
+    const existingCodes = new Set(currentClients.map((c) => c.code_client));
+    const existingIds = currentClients.map((c) => c.id);
+    const today = new Date().toISOString().split('T')[0];
+
+    const created: Client[] = [];
+    let skipped = 0;
+
+    for (let i = 0; i < rawItems.length; i++) {
+      const itemRaw = rawItems[i];
+      if (!itemRaw || typeof itemRaw !== 'object' || Array.isArray(itemRaw)) {
+        skipped++;
+        continue;
+      }
+      const body = stripDangerousKeys(itemRaw as Record<string, unknown>);
+      const check = validateClientFields(body);
+      if (!check.valid) {
+        return res.status(400).json({ success: false, error: `Ligne ${i + 1} invalide : ${check.error}` });
+      }
+      const name = typeof body.raison_sociale === 'string' ? body.raison_sociale.trim() : '';
+      const ice = typeof body.ice === 'string' ? body.ice.trim() : '';
+      const meaningfulIce = ice && ice !== '000000000000000' ? ice : '';
+      const nameKey = name.toLowerCase();
+
+      if (!name || existingNames.has(nameKey) || (meaningfulIce && existingIces.has(meaningfulIce))) {
+        skipped++;
+        continue;
+      }
+
+      const id = generateNextId('CLI', [...existingIds, ...created.map((c) => c.id)]);
+      const slug = name.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'IMP';
+      let code = `CLI-${slug}`;
+      if (existingCodes.has(code)) {
+        let suffix = 1;
+        while (existingCodes.has(`${code}-${String(suffix).padStart(2, '0')}`)) suffix++;
+        code = `${code}-${String(suffix).padStart(2, '0')}`;
+      }
+
+      const newClient: Client = {
+        id,
+        code_client: code,
+        raison_sociale: sanitizeForSheet(name),
+        type: (body.type as Client['type']) || 'société',
+        ice,
+        if: typeof body.if === 'string' ? body.if.trim() : '',
+        rc: typeof body.rc === 'string' ? body.rc.trim() : '',
+        contact_nom: typeof body.contact_nom === 'string' ? sanitizeForSheet(body.contact_nom.trim()) : '',
+        contact_fonction: typeof body.contact_fonction === 'string' ? sanitizeForSheet(body.contact_fonction.trim()) : '',
+        telephone: typeof body.telephone === 'string' ? body.telephone.trim() : '',
+        email: typeof body.email === 'string' ? body.email.trim().toLowerCase() : '',
+        adresse: typeof body.adresse === 'string' ? sanitizeForSheet(body.adresse.trim()) : '',
+        ville: typeof body.ville === 'string' && body.ville.trim() ? sanitizeForSheet(body.ville.trim()) : 'Casablanca',
+        statut: (body.statut as Client['statut']) || 'actif',
+        commercial_id:
+          typeof body.commercial_id === 'string' && body.commercial_id.trim()
+            ? body.commercial_id.trim()
+            : auth.user.role === 'commercial'
+            ? auth.user.employee_id || ''
+            : '',
+        date_creation: typeof body.date_creation === 'string' && body.date_creation.trim() ? body.date_creation.trim() : today,
+        notes: typeof body.notes === 'string' ? sanitizeForSheet(body.notes.trim()) : '',
+      };
+
+      existingNames.add(nameKey);
+      if (meaningfulIce) existingIces.add(meaningfulIce);
+      existingCodes.add(code);
+      created.push(newClient);
+    }
+
+    if (created.length > 0) {
+      const prevClients = db.clients;
+      const prevAuditLogs = db.auditLogs;
+      db.clients = [...created, ...prevClients];
+      const auditEntry = appendServerAudit(
+        { id: auth.user.id, name: auth.user.name },
+        'créer',
+        'Clients',
+        `IMPORT-${created.length}`,
+        null,
+        { imported: created.length, skipped },
+        req.ip || 'server'
+      );
+      const saved = await runDrizzleMutationOrRespondError(
+        res,
+        async () => {
+          await createClientsBatchWithAuditInDb(created, auditEntry);
+        },
+        () => {
+          db.clients = prevClients;
+          db.auditLogs = prevAuditLogs;
+        }
+      );
+      if (!saved) return;
+    }
+
+    return res.status(201).json({
+      success: true,
+      imported: created.length,
+      skipped,
+      data: created,
+    });
+  });
+
   app.put('/api/clients/:id', enforcePermission('manage_clients'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const clientId = req.params.id;
-    const target = db.clients.find((c) => c.id === clientId);
+    let target: Client | null = null;
+    try {
+      target =
+        usePostgres && !persistOverride
+          ? await getClientByIdFromDb(clientId)
+          : db.clients.find((c) => c.id === clientId) || null;
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to read client for update: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
     if (!target) {
       return res.status(404).json({ success: false, error: 'Client introuvable.' });
+    }
+    if (!canMutateClient(auth.user, target)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Accès refusé : ce client est attribué à un autre commercial.',
+      });
     }
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateClientFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
-    const idx = db.clients.indexOf(target);
+
     const prevClient = { ...target };
     const updatedClient: Client = { ...target };
     if (typeof body.raison_sociale === 'string') {
@@ -1430,15 +1783,25 @@ export async function createExpressApp() {
       if (!nextName) {
         return res.status(400).json({ success: false, error: 'La raison sociale ne peut pas être vide.' });
       }
-      if (db.clients.some((c) => c.id !== clientId && c.raison_sociale.toLowerCase() === nextName.toLowerCase())) {
+      const dupName =
+        usePostgres && !persistOverride
+          ? await findDuplicateClientInDb(nextName, '', clientId)
+          : db.clients.find((c) => c.id !== clientId && c.raison_sociale.trim().toLowerCase() === nextName.toLowerCase()) || null;
+      if (dupName) {
         return res.status(400).json({ success: false, error: 'Un autre client porte déjà cette raison sociale.' });
       }
-      updatedClient.raison_sociale = nextName;
+      updatedClient.raison_sociale = sanitizeForSheet(nextName);
     }
     if (typeof body.ice === 'string') {
       const nextIce = body.ice.trim();
-      if (nextIce && db.clients.some((c) => c.id !== clientId && c.ice.trim() === nextIce)) {
-        return res.status(400).json({ success: false, error: 'Un autre client utilise déjà cet ICE.' });
+      if (nextIce && nextIce !== '000000000000000') {
+        const dupIce =
+          usePostgres && !persistOverride
+            ? await findDuplicateClientInDb('__NO_NAME_MATCH__', nextIce, clientId)
+            : db.clients.find((c) => c.id !== clientId && c.ice.trim() === nextIce) || null;
+        if (dupIce) {
+          return res.status(400).json({ success: false, error: 'Un autre client utilise déjà cet ICE.' });
+        }
       }
       updatedClient.ice = nextIce;
     }
@@ -1458,119 +1821,551 @@ export async function createExpressApp() {
     ];
     for (const field of editableFields) {
       if (body[field] !== undefined) {
-        (updatedClient as any)[field] = body[field];
+        const val = body[field];
+        if (typeof val === 'string') {
+          if (field === 'email') {
+            (updatedClient as any)[field] = val.trim().toLowerCase();
+          } else if (field === 'contact_nom' || field === 'contact_fonction' || field === 'adresse' || field === 'ville' || field === 'notes') {
+            (updatedClient as any)[field] = sanitizeForSheet(val.trim());
+          } else {
+            (updatedClient as any)[field] = val.trim();
+          }
+        } else {
+          (updatedClient as any)[field] = val;
+        }
       }
     }
-    db.clients[idx] = updatedClient;
-    const saved = await persistOrRespondError(res, () => {
-      db.clients[idx] = prevClient;
-    });
+    const prevClients = [...db.clients];
+    const prevAuditLogs = db.auditLogs;
+    const idx = db.clients.findIndex((c) => c.id === clientId);
+    if (idx >= 0) db.clients[idx] = updatedClient;
+    else db.clients = [updatedClient, ...db.clients];
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Clients',
+      clientId,
+      { raison_sociale: prevClient.raison_sociale, ice: prevClient.ice, statut: prevClient.statut, email: prevClient.email },
+      { raison_sociale: updatedClient.raison_sociale, ice: updatedClient.ice, statut: updatedClient.statut, email: updatedClient.email },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      async () => {
+        await updateClientWithAuditInDb(updatedClient, auditEntry);
+      },
+      () => {
+        db.clients = prevClients;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.json({ success: true, data: updatedClient });
   });
 
   app.delete('/api/clients/:id', enforcePermission('manage_clients'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const clientId = req.params.id;
-    const check = canDeleteClientSafely(clientId, db.projects, db.contracts, db.invoices);
-    if (!check.allowed) {
-      return res.status(400).json({
-        success: false,
-        error: `Suppression impossible : ce client est lié à ${check.counts.projects} projet(s), ${check.counts.contracts} contrat(s) et ${check.counts.invoices} facture(s).`,
-        counts: check.counts,
-      });
+    let target: Client | null = null;
+    try {
+      target =
+        usePostgres && !persistOverride
+          ? await getClientByIdFromDb(clientId)
+          : db.clients.find((c) => c.id === clientId) || null;
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to read client for delete: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
     }
-    const idx = db.clients.findIndex((c) => c.id === clientId);
-    if (idx === -1) {
+    if (!target) {
       return res.status(404).json({ success: false, error: 'Client introuvable.' });
     }
-    const prevClients = [...db.clients];
-    db.clients.splice(idx, 1);
-    const saved = await persistOrRespondError(res, () => {
-      db.clients = prevClients;
-    });
+    if (!canMutateClient(auth.user, target)) {
+      return res.status(403).json({
+        success: false,
+        error: 'Accès refusé : ce client est attribué à un autre commercial.',
+      });
+    }
+
+    let counts: {
+      projects: number;
+      contracts: number;
+      invoices: number;
+      quotes: number;
+      payments: number;
+      siteVisits: number;
+    };
+    let allowed: boolean;
+    try {
+      if (usePostgres && !persistOverride) {
+        counts = await countClientDependenciesInDb(clientId);
+        allowed =
+          counts.projects === 0 &&
+          counts.contracts === 0 &&
+          counts.invoices === 0 &&
+          counts.quotes === 0 &&
+          counts.payments === 0 &&
+          counts.siteVisits === 0;
+      } else {
+        const check = canDeleteClientSafely(clientId, db.projects, db.contracts, db.invoices, {
+          quotes: db.quotes,
+          payments: db.payments,
+          siteVisits: db.siteVisits,
+        });
+        counts = check.counts;
+        allowed = check.allowed;
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to check client dependencies: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
+    if (!allowed) {
+      const parts: string[] = [];
+      if (counts.projects > 0) parts.push(`${counts.projects} projet(s)`);
+      if (counts.contracts > 0) parts.push(`${counts.contracts} contrat(s)`);
+      if (counts.invoices > 0) parts.push(`${counts.invoices} facture(s)`);
+      if (counts.quotes > 0) parts.push(`${counts.quotes} devis`);
+      if (counts.payments > 0) parts.push(`${counts.payments} paiement(s)`);
+      if (counts.siteVisits > 0) parts.push(`${counts.siteVisits} visite(s)`);
+      return res.status(400).json({
+        success: false,
+        error: `Suppression impossible : ce client est lié à ${parts.join(', ')}.`,
+        counts,
+      });
+    }
+    const prevClients = db.clients;
+    const prevAuditLogs = db.auditLogs;
+    db.clients = prevClients.filter((c) => c.id !== clientId);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Clients',
+      target.id,
+      { id: target.id, code_client: target.code_client, raison_sociale: target.raison_sociale },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      async () => {
+        await deleteClientWithAuditInDb(clientId, auditEntry);
+      },
+      () => {
+        db.clients = prevClients;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.json({ success: true, message: 'Client supprimé.' });
   });
 
   // Projects
-  app.get('/api/projects', enforcePermission('manage_projects', 'manage_contracts', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.projects });
+  app.get('/api/projects', enforcePermission('manage_projects', 'manage_contracts', 'view_reports_exports'), (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const rows = db.projects.filter((p) => {
+      if (statut && statut !== 'all' && p.statut !== statut) return false;
+      if (clientId && clientId !== 'all' && p.client_id !== clientId) return false;
+      if (search) {
+        const hay = `${p.id || ''} ${p.nom_systeme || ''} ${p.type || ''} ${p.description || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/projects', enforcePermission('manage_projects'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
-    if (!body.client_id || !body.nom_systeme) {
+    const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+    const nomSysteme = typeof body.nom_systeme === 'string' ? body.nom_systeme.trim() : '';
+    if (!clientId || !nomSysteme) {
       return res.status(400).json({ success: false, error: 'client_id et nom_systeme sont obligatoires.' });
     }
     const validCheck = validateProjectFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    if (!db.clients.some((c) => c.id === clientId)) {
+      return res.status(400).json({ success: false, error: 'Client associé introuvable.' });
+    }
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
     if (requestedId && db.projects.some((p) => p.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un projet avec cet identifiant existe déjà.' });
     }
-    const project = { ...(body as any), id: requestedId || generateNextId('PRJ', db.projects.map((p) => p.id)) };
-    db.projects.unshift(project);
+    const today = new Date().toISOString().split('T')[0];
+    const project: Project = {
+      id: requestedId || generateNextId('PRJ', db.projects.map((p) => p.id)),
+      client_id: clientId,
+      nom_systeme: sanitizeForSheet(nomSysteme),
+      type: (body.type as Project['type']) || 'application',
+      description: typeof body.description === 'string' ? sanitizeForSheet(body.description.trim()) : '',
+      technologies: typeof body.technologies === 'string' ? sanitizeForSheet(body.technologies.trim()) : '',
+      date_signature: typeof body.date_signature === 'string' && body.date_signature.trim() ? body.date_signature.trim() : today,
+      date_livraison: typeof body.date_livraison === 'string' && body.date_livraison.trim() ? body.date_livraison.trim() : today,
+      prix_vente_ht: typeof body.prix_vente_ht === 'number' && Number.isFinite(body.prix_vente_ht) ? body.prix_vente_ht : 0,
+      statut: (body.statut as Project['statut']) || 'en cours',
+      chef_projet_id: typeof body.chef_projet_id === 'string' ? body.chef_projet_id.trim() : '',
+      url_production: typeof body.url_production === 'string' ? body.url_production.trim() : undefined,
+      lien_documentation: typeof body.lien_documentation === 'string' ? body.lien_documentation.trim() : undefined,
+    };
+    const prevProjects = db.projects;
+    const prevAuditLogs = db.auditLogs;
+    db.projects = [project, ...prevProjects];
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Projects',
+      project.id,
+      null,
+      { id: project.id, client_id: project.client_id, nom_systeme: project.nom_systeme, statut: project.statut },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
-      db.projects = db.projects.filter((p) => p.id !== project.id);
+      db.projects = prevProjects;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
     res.status(201).json({ success: true, data: project });
   });
   app.put('/api/projects/:id', enforcePermission('manage_projects'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.projects.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Projet introuvable.' });
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateProjectFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.projects[idx];
-    db.projects[idx] = { ...prev, ...(body as any), id: prev.id };
+    if (body.client_id !== undefined) {
+      const nextClientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+      if (!nextClientId || !db.clients.some((c) => c.id === nextClientId)) {
+        return res.status(400).json({ success: false, error: 'Client associé introuvable.' });
+      }
+    }
+    if (body.nom_systeme !== undefined && (typeof body.nom_systeme !== 'string' || !body.nom_systeme.trim())) {
+      return res.status(400).json({ success: false, error: 'Le nom du système ne peut pas être vide.' });
+    }
+    const updated: Project = { ...prev };
+    const fields: Array<keyof Project> = [
+      'client_id',
+      'nom_systeme',
+      'type',
+      'description',
+      'technologies',
+      'date_signature',
+      'date_livraison',
+      'prix_vente_ht',
+      'statut',
+      'chef_projet_id',
+      'url_production',
+      'lien_documentation',
+    ];
+    for (const f of fields) {
+      if (body[f] !== undefined) {
+        const val = body[f];
+        if (typeof val === 'string') {
+          if (f === 'nom_systeme' || f === 'description' || f === 'technologies') {
+            (updated as any)[f] = sanitizeForSheet(val.trim());
+          } else {
+            (updated as any)[f] = val.trim();
+          }
+        } else {
+          (updated as any)[f] = val;
+        }
+      }
+    }
+    const prevProjects = [...db.projects];
+    const prevAuditLogs = db.auditLogs;
+    db.projects[idx] = updated;
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Projects',
+      prev.id,
+      { nom_systeme: prev.nom_systeme, statut: prev.statut, prix_vente_ht: prev.prix_vente_ht },
+      { nom_systeme: updated.nom_systeme, statut: updated.statut, prix_vente_ht: updated.prix_vente_ht },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
-      db.projects[idx] = prev;
+      db.projects = prevProjects;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
-    res.json({ success: true, data: db.projects[idx] });
+    res.json({ success: true, data: updated });
+  });
+  app.delete('/api/projects/:id', enforcePermission('manage_projects'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.projects.find((p) => p.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Projet introuvable.' });
+    const check = canDeleteProjectSafely(
+      target.id,
+      db.contracts,
+      db.invoices,
+      db.quotes,
+      db.siteVisits,
+      db.dailyReports
+    );
+    if (!check.allowed) {
+      const parts: string[] = [];
+      if (check.counts.contracts > 0) parts.push(`${check.counts.contracts} contrat(s)`);
+      if (check.counts.invoices > 0) parts.push(`${check.counts.invoices} facture(s)`);
+      if (check.counts.quotes > 0) parts.push(`${check.counts.quotes} devis`);
+      if (check.counts.siteVisits > 0) parts.push(`${check.counts.siteVisits} visite(s)`);
+      if (check.counts.reportTasks > 0) parts.push(`${check.counts.reportTasks} tâche(s) de rapport`);
+      return res.status(409).json({
+        success: false,
+        error: `Suppression impossible : ce projet est lié à ${parts.join(', ')}.`,
+        counts: check.counts,
+      });
+    }
+    const prevProjects = db.projects;
+    const prevAuditLogs = db.auditLogs;
+    db.projects = prevProjects.filter((p) => p.id !== target.id);
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Projects',
+      target.id,
+      { id: target.id, client_id: target.client_id, nom_systeme: target.nom_systeme },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await persistOrRespondError(res, () => {
+      db.projects = prevProjects;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+    res.json({ success: true, message: 'Projet supprimé.' });
   });
 
   // Contracts
-  app.get('/api/contracts', enforcePermission('manage_contracts', 'cancel_pack', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.contracts });
+  app.get('/api/contracts', enforcePermission('manage_contracts', 'cancel_pack', 'view_reports_exports'), (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const rows = db.contracts.filter((c) => {
+      if (statut && statut !== 'all' && c.statut !== statut) return false;
+      if (clientId && clientId !== 'all' && c.client_id !== clientId) return false;
+      if (search) {
+        const hay = `${c.id || ''} ${c.numero_contrat || ''} ${c.periodicite || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/contracts', enforcePermission('manage_contracts'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
-    if (!body.client_id) {
+    const clientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+    const projectId = typeof body.project_id === 'string' ? body.project_id.trim() : '';
+    if (!clientId) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
     }
     const validCheck = validateContractFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+    if (!db.clients.some((c) => c.id === clientId)) {
+      return res.status(400).json({ success: false, error: 'Client associé introuvable.' });
+    }
+    if (projectId && !db.projects.some((p) => p.id === projectId)) {
+      return res.status(400).json({ success: false, error: 'Projet associé introuvable.' });
+    }
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
     if (requestedId && db.contracts.some((c) => c.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un contrat avec cet identifiant existe déjà.' });
     }
-    const contract = { ...(body as any), id: requestedId || generateNextId('CTR', db.contracts.map((c) => c.id)) };
-    db.contracts.unshift(contract);
+
+    const prevContracts = db.contracts;
+    const prevCounters = { ...db.counters };
+    const prevAuditLogs = db.auditLogs;
+
+    const year = new Date().getFullYear();
+    const existingNums = new Set(db.contracts.map((c) => c.numero_contrat));
+    let numeroContrat = typeof body.numero_contrat === 'string' ? body.numero_contrat.trim() : '';
+    let nextCounter = db.counters.contract;
+    if (!numeroContrat || existingNums.has(numeroContrat)) {
+      do {
+        nextCounter += 1;
+        numeroContrat = `CTR-${year}-${String(nextCounter).padStart(3, '0')}`;
+      } while (existingNums.has(numeroContrat));
+      db.counters = { ...db.counters, contract: nextCounter };
+    }
+
+    const today = new Date().toISOString().split('T')[0];
+    const contract: Contract = {
+      id: requestedId || generateNextId('CTR', db.contracts.map((c) => c.id)),
+      numero_contrat: numeroContrat,
+      client_id: clientId,
+      project_id: projectId,
+      type: (body.type as Contract['type']) || 'complète',
+      date_debut: typeof body.date_debut === 'string' && body.date_debut.trim() ? body.date_debut.trim() : today,
+      date_fin: typeof body.date_fin === 'string' && body.date_fin.trim() ? body.date_fin.trim() : today,
+      periodicite: (body.periodicite as Contract['periodicite']) || 'mensuelle',
+      montant_ht: typeof body.montant_ht === 'number' && Number.isFinite(body.montant_ht) ? body.montant_ht : 0,
+      renouvellement_auto: body.renouvellement_auto !== undefined ? Boolean(body.renouvellement_auto) : true,
+      preavis_jours: typeof body.preavis_jours === 'number' && Number.isInteger(body.preavis_jours) ? body.preavis_jours : 30,
+      prochaine_facturation:
+        typeof body.prochaine_facturation === 'string' && body.prochaine_facturation.trim()
+          ? body.prochaine_facturation.trim()
+          : today,
+      sla_description: typeof body.sla_description === 'string' ? sanitizeForSheet(body.sla_description.trim()) : '',
+      heures_incluses: typeof body.heures_incluses === 'number' && Number.isFinite(body.heures_incluses) ? body.heures_incluses : 0,
+      statut: (body.statut as Contract['statut']) || 'actif',
+      fichier_pdf_url: typeof body.fichier_pdf_url === 'string' ? body.fichier_pdf_url.trim() : undefined,
+    };
+
+    db.contracts = [contract, ...prevContracts];
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Contracts',
+      contract.id,
+      null,
+      { id: contract.id, numero_contrat: contract.numero_contrat, client_id: contract.client_id, montant_ht: contract.montant_ht },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
-      db.contracts = db.contracts.filter((c) => c.id !== contract.id);
+      db.contracts = prevContracts;
+      db.counters = prevCounters;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
-    res.status(201).json({ success: true, data: contract });
+    res.status(201).json({ success: true, data: contract, counters: db.counters });
   });
   app.put('/api/contracts/:id', enforcePermission('manage_contracts'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.contracts.findIndex((c) => c.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateContractFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.contracts[idx];
-    db.contracts[idx] = { ...prev, ...(body as any), id: prev.id };
+    if (body.client_id !== undefined) {
+      const nextClientId = typeof body.client_id === 'string' ? body.client_id.trim() : '';
+      if (!nextClientId || !db.clients.some((c) => c.id === nextClientId)) {
+        return res.status(400).json({ success: false, error: 'Client associé introuvable.' });
+      }
+    }
+    if (body.project_id !== undefined) {
+      const nextProjectId = typeof body.project_id === 'string' ? body.project_id.trim() : '';
+      if (nextProjectId && !db.projects.some((p) => p.id === nextProjectId)) {
+        return res.status(400).json({ success: false, error: 'Projet associé introuvable.' });
+      }
+    }
+    const updated: Contract = { ...prev };
+    const fields: Array<keyof Contract> = [
+      'client_id',
+      'project_id',
+      'type',
+      'date_debut',
+      'date_fin',
+      'periodicite',
+      'montant_ht',
+      'renouvellement_auto',
+      'preavis_jours',
+      'prochaine_facturation',
+      'sla_description',
+      'heures_incluses',
+      'statut',
+      'fichier_pdf_url',
+    ];
+    for (const f of fields) {
+      if (body[f] !== undefined) {
+        const val = body[f];
+        if (typeof val === 'string') {
+          (updated as any)[f] = f === 'sla_description' ? sanitizeForSheet(val.trim()) : val.trim();
+        } else {
+          (updated as any)[f] = val;
+        }
+      }
+    }
+    const prevContracts = [...db.contracts];
+    const prevAuditLogs = db.auditLogs;
+    db.contracts[idx] = updated;
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Contracts',
+      prev.id,
+      { numero_contrat: prev.numero_contrat, statut: prev.statut, montant_ht: prev.montant_ht, prochaine_facturation: prev.prochaine_facturation },
+      { numero_contrat: updated.numero_contrat, statut: updated.statut, montant_ht: updated.montant_ht, prochaine_facturation: updated.prochaine_facturation },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
-      db.contracts[idx] = prev;
+      db.contracts = prevContracts;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
-    res.json({ success: true, data: db.contracts[idx] });
+    res.json({ success: true, data: updated });
+  });
+  app.delete('/api/contracts/:id', enforcePermission('manage_contracts'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.contracts.find((c) => c.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
+    const check = canDeleteContractSafely(target.id, db.invoices, db.siteVisits);
+    if (!check.allowed) {
+      const parts: string[] = [];
+      if (check.counts.invoices > 0) parts.push(`${check.counts.invoices} facture(s)`);
+      if (check.counts.siteVisits > 0) parts.push(`${check.counts.siteVisits} visite(s)`);
+      return res.status(409).json({
+        success: false,
+        error: `Suppression impossible : ce contrat est lié à ${parts.join(', ')}. Utilisez "Annuler le pack" pour résilier un contrat facturé.`,
+        counts: check.counts,
+      });
+    }
+    const prevContracts = db.contracts;
+    const prevAuditLogs = db.auditLogs;
+    db.contracts = prevContracts.filter((c) => c.id !== target.id);
+    appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Contracts',
+      target.id,
+      { id: target.id, numero_contrat: target.numero_contrat, client_id: target.client_id },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await persistOrRespondError(res, () => {
+      db.contracts = prevContracts;
+      db.auditLogs = prevAuditLogs;
+    });
+    if (!saved) return;
+    res.json({ success: true, message: 'Contrat supprimé.' });
   });
 
   // Invoices
   app.get('/api/invoices', enforcePermission('manage_invoices', 'manage_reminders', 'cancel_extras', 'view_reports_exports'), (req, res) => {
-    const page = applyOptionalPagination(db.invoices, req.query as Record<string, unknown>);
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const type = typeof req.query.type === 'string' ? req.query.type.trim() : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const rows = db.invoices.filter((inv) => {
+      if (statut && statut !== 'all' && inv.statut !== statut) return false;
+      if (type && type !== 'all' && inv.type !== type) return false;
+      if (clientId && clientId !== 'all' && inv.client_id !== clientId) return false;
+      if (from && inv.date_emission < from) return false;
+      if (to && inv.date_emission > to) return false;
+      if (search) {
+        const hay = `${inv.id || ''} ${inv.numero || ''} ${inv.notes || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
     if (!page.valid) return res.status(400).json({ success: false, error: page.error });
     res.json(
       page.paginated
@@ -1616,27 +2411,68 @@ export async function createExpressApp() {
   app.get(
     '/api/employees',
     enforcePermission('manage_employees', 'manage_payroll', 'manage_team_reports', 'manage_projects'),
-    (req, res) => {
+    async (req, res) => {
       const auth = (req as AuthenticatedRequest).auth!;
+      const isComptable = String(auth.user.role || '').toLowerCase() === 'comptable';
       const fullAccess =
         hasPermission(auth.user.role, 'manage_employees', db.roles) ||
-        hasPermission(auth.user.role, 'manage_payroll', db.roles);
-      if (fullAccess) {
-        return res.json({ success: true, data: db.employees });
+        (hasPermission(auth.user.role, 'manage_payroll', db.roles) && !isComptable);
+
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+      const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+      const departement =
+        typeof req.query.departement === 'string' ? req.query.departement.trim() : '';
+
+      let sourceRows: Employee[];
+      try {
+        if (usePostgres && !persistOverride) {
+          sourceRows = await listEmployeesFromDb({
+            search: search || undefined,
+            statut: statut || undefined,
+            departement: departement || undefined,
+          });
+          if (!search && (!statut || statut === 'all') && (!departement || departement === 'all')) {
+            db.employees = sourceRows;
+          }
+        } else {
+          const term = search.toLowerCase();
+          sourceRows = db.employees.filter((e) => {
+            if (statut && statut !== 'all' && e.statut !== statut) return false;
+            if (departement && departement !== 'all' && e.departement !== departement) return false;
+            if (term) {
+              const hay = `${e.nom || ''} ${e.prenom || ''} ${e.matricule || ''} ${e.poste || ''} ${e.email || ''} ${e.departement || ''}`.toLowerCase();
+              if (!hay.includes(term)) return false;
+            }
+            return true;
+          });
+        }
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to list employees: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
       }
-      const scrubbed = db.employees.map((e) => ({
-        ...e,
-        date_naissance: '',
-        salaire_brut_base: 0,
-        salaire_net_base: 0,
-        hourly_cost: 0,
-        rib: '',
-        cin: '',
-        numero_cnss: '',
-        adresse: '',
-        telephone: '',
-      }));
-      res.json({ success: true, data: scrubbed });
+
+      const finalRows = fullAccess
+        ? sourceRows
+        : sourceRows.map((e) => ({
+            ...e,
+            date_naissance: '',
+            salaire_brut_base: 0,
+            salaire_net_base: 0,
+            hourly_cost: 0,
+            rib: '',
+            cin: '',
+            numero_cnss: '',
+            adresse: '',
+            telephone: '',
+          }));
+
+      const page = applyOptionalPagination(finalRows, req.query as Record<string, unknown>);
+      if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+      return res.json(
+        page.paginated
+          ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+          : { success: true, data: page.data }
+      );
     }
   );
   const generateNextEmployeeMatricule = (): string => {
@@ -1845,11 +2681,131 @@ export async function createExpressApp() {
     res.json({ success: true, message: 'Employé supprimé.' });
   });
 
-  // Payrolls
-  app.get('/api/payrolls', enforcePermission('manage_payroll', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.payrolls });
+  // Payrolls (Paie) — direct Drizzle persistence, workflow locks, comptable totals-only privacy
+  app.get('/api/payrolls', enforcePermission('manage_payroll', 'view_reports_exports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const isComptable = String(auth.user.role || '').toLowerCase() === 'comptable';
+    const mois = typeof req.query.mois === 'string' ? req.query.mois.trim() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const employeeId = typeof req.query.employee_id === 'string' ? req.query.employee_id.trim() : '';
+    const departement = typeof req.query.departement === 'string' ? req.query.departement.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    let sourceRows: Payroll[];
+    try {
+      if (usePostgres && !persistOverride) {
+        sourceRows = await listPayrollsFromDb({
+          mois: mois || undefined,
+          statut: statut || undefined,
+          employeeId: employeeId || undefined,
+          departement: departement || undefined,
+          search: search || undefined,
+        });
+        if (!mois && (!statut || statut === 'all') && !employeeId && (!departement || departement === 'all') && !search) {
+          db.payrolls = sourceRows;
+        }
+      } else {
+        const empById = new Map(db.employees.map((e) => [e.id, e]));
+        const term = search.toLowerCase();
+        sourceRows = db.payrolls.filter((p) => {
+          if (mois && mois !== 'all' && p.mois !== mois) return false;
+          if (statut && statut !== 'all' && p.statut !== statut) return false;
+          if (employeeId && employeeId !== 'all' && p.employee_id !== employeeId) return false;
+          const emp = empById.get(p.employee_id);
+          if (departement && departement !== 'all' && emp?.departement !== departement) return false;
+          if (term) {
+            const hay = `${p.id || ''} ${p.mois || ''} ${emp?.nom || ''} ${emp?.prenom || ''} ${emp?.matricule || ''} ${emp?.poste || ''}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        });
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to list payrolls: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
+    const totals = {
+      count: sourceRows.length,
+      salaire_brut: round2(sourceRows.reduce((s, p) => s + (Number(p.salaire_brut) || 0), 0)),
+      cnss_salarie: round2(sourceRows.reduce((s, p) => s + (Number(p.cnss_salarie) || 0), 0)),
+      amo: round2(sourceRows.reduce((s, p) => s + (Number(p.amo) || 0), 0)),
+      ir: round2(sourceRows.reduce((s, p) => s + (Number(p.ir) || 0), 0)),
+      net_a_payer: round2(sourceRows.reduce((s, p) => s + (Number(p.net_a_payer) || 0), 0)),
+    };
+
+    if (isComptable) {
+      return res.json({
+        success: true,
+        data: [],
+        totalsOnly: true,
+        totals,
+        total: 0,
+        limit: 0,
+        offset: 0,
+      });
+    }
+
+    const page = applyOptionalPagination(sourceRows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    return res.json(
+      page.paginated
+        ? { success: true, data: page.data, totals, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data, totals }
+    );
   });
+
+  app.post('/api/payrolls/generate', enforcePermission('manage_payroll'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (String(auth.user.role || '').toLowerCase() === 'comptable') {
+      return res.status(403).json({ success: false, error: 'Le rôle comptable a un accès en lecture seule (totaux uniquement) sur la paie.' });
+    }
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const mois = typeof body.mois === 'string' ? body.mois.trim() : '';
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(mois)) {
+      return res.status(400).json({ success: false, error: 'mois invalide (format YYYY-MM requis).' });
+    }
+    const result = buildMonthlyPayrollBatch({
+      monthStr: mois,
+      employees: db.employees,
+      siteVisits: db.siteVisits,
+      existingPayrolls: db.payrolls,
+      settings: db.settings,
+    });
+    const monthRows = result.payrolls.filter((p) => p.mois === mois);
+    const prevPayrolls = db.payrolls;
+    const prevAuditLogs = db.auditLogs;
+    db.payrolls = result.payrolls;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Payrolls',
+      mois,
+      null,
+      { created: result.created, updated: result.updated, preserved: result.preserved },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertPayrollsBatchWithAuditInDb(monthRows, auditEntry),
+      () => {
+        db.payrolls = prevPayrolls;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.status(200).json({
+      success: true,
+      data: monthRows,
+      summary: { created: result.created, updated: result.updated, preserved: result.preserved },
+    });
+  });
+
   app.post('/api/payrolls', enforcePermission('manage_payroll'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (String(auth.user.role || '').toLowerCase() === 'comptable') {
+      return res.status(403).json({ success: false, error: 'Le rôle comptable ne peut pas créer de bulletin de paie.' });
+    }
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.employee_id || !body.mois) {
       return res.status(400).json({ success: false, error: 'employee_id et mois sont obligatoires.' });
@@ -1860,32 +2816,227 @@ export async function createExpressApp() {
     if (requestedId && db.payrolls.some((p) => p.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un bulletin de paie avec cet identifiant existe déjà.' });
     }
-    const payroll = { ...(body as any), id: requestedId || generateNextId('PAY', db.payrolls.map((p) => p.id)) };
-    db.payrolls.unshift(payroll);
-    const saved = await persistOrRespondError(res, () => {
-      db.payrolls = db.payrolls.filter((p) => p.id !== payroll.id);
-    });
+    const payroll: Payroll = {
+      ...(body as any),
+      id: requestedId || generateNextId('PAY', db.payrolls.map((p) => p.id)),
+      statut: (body.statut as Payroll['statut']) || 'brouillon',
+    };
+    const prevPayrolls = db.payrolls;
+    const prevAuditLogs = db.auditLogs;
+    db.payrolls = [payroll, ...db.payrolls];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Payrolls',
+      payroll.id,
+      null,
+      { id: payroll.id, employee_id: payroll.employee_id, mois: payroll.mois, net_a_payer: payroll.net_a_payer },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertPayrollWithAuditInDb(payroll, auditEntry).then(() => undefined),
+      () => {
+        db.payrolls = prevPayrolls;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: payroll });
   });
+
   app.put('/api/payrolls/:id', enforcePermission('manage_payroll'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (String(auth.user.role || '').toLowerCase() === 'comptable') {
+      return res.status(403).json({ success: false, error: 'Le rôle comptable ne peut pas modifier de bulletin de paie.' });
+    }
     const idx = db.payrolls.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Bulletin de paie introuvable.' });
+    const prev = db.payrolls[idx];
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validatePayrollFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
-    const prev = db.payrolls[idx];
-    db.payrolls[idx] = { ...prev, ...(body as any), id: prev.id };
-    const saved = await persistOrRespondError(res, () => {
-      db.payrolls[idx] = prev;
-    });
+
+    const nextStatus = typeof body.statut === 'string' ? (body.statut as Payroll['statut']) : prev.statut;
+    const variableKeys = ['primes', 'heures_sup', 'indemnites_deplacement', 'avances', 'autres_retenues', 'salaire_brut', 'cnss_salarie', 'amo', 'ir', 'net_a_payer'];
+    const touchesFinancials = variableKeys.some((k) => body[k] !== undefined);
+
+    if (prev.statut === 'payée') {
+      return res.status(409).json({ success: false, error: 'Ce bulletin est déjà payé et verrouillé.' });
+    }
+    if (prev.statut === 'validée' && (touchesFinancials || nextStatus === 'brouillon')) {
+      return res.status(409).json({ success: false, error: 'Un bulletin validé ne peut plus être modifié. Seul le passage en "payée" est autorisé.' });
+    }
+    if (prev.statut === 'brouillon' && nextStatus === 'payée') {
+      return res.status(400).json({ success: false, error: 'Un bulletin doit être validé avant d’être marqué payé.' });
+    }
+
+    let updated: Payroll;
+    if (
+      prev.statut === 'brouillon' &&
+      (body.primes !== undefined ||
+        body.heures_sup !== undefined ||
+        body.indemnites_deplacement !== undefined ||
+        body.avances !== undefined ||
+        body.autres_retenues !== undefined)
+    ) {
+      const emp = db.employees.find((e) => e.id === prev.employee_id);
+      const calcRes = recalculatePayrollRecord({
+        payroll: prev,
+        employee: emp,
+        updates: {
+          primes: body.primes !== undefined ? Number(body.primes) : undefined,
+          heures_sup: body.heures_sup !== undefined ? Number(body.heures_sup) : undefined,
+          indemnites_deplacement:
+            body.indemnites_deplacement !== undefined ? Number(body.indemnites_deplacement) : undefined,
+          avances: body.avances !== undefined ? Number(body.avances) : undefined,
+          autres_retenues: body.autres_retenues !== undefined ? Number(body.autres_retenues) : undefined,
+        },
+        settings: db.settings,
+      });
+      if (!calcRes.success || !calcRes.payroll) {
+        return res.status(400).json({ success: false, error: calcRes.error || 'Calcul de paie invalide.' });
+      }
+      updated = {
+        ...calcRes.payroll,
+        statut: nextStatus,
+        date_paiement: typeof body.date_paiement === 'string' ? body.date_paiement : calcRes.payroll.date_paiement,
+      };
+    } else {
+      updated = {
+        ...prev,
+        ...(body as any),
+        id: prev.id,
+        employee_id: prev.employee_id,
+        mois: prev.mois,
+        statut: nextStatus,
+      };
+    }
+
+    if (prev.statut === 'validée' && nextStatus === 'payée' && !updated.date_paiement) {
+      updated.date_paiement = new Date().toISOString().split('T')[0];
+    }
+
+    let autoExpense: Expense | null = null;
+    if (prev.statut === 'brouillon' && nextStatus === 'validée' && !updated.expense_id) {
+      const emp = db.employees.find((e) => e.id === updated.employee_id);
+      const expId = `EXP-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 4).toUpperCase()}`;
+      autoExpense = {
+        id: expId,
+        date: new Date().toISOString().split('T')[0],
+        categorie_id: 'CAT-001',
+        libelle: `Salaire ${updated.mois} - ${emp ? emp.prenom + ' ' + emp.nom : updated.employee_id}`,
+        fournisseur: emp ? `${emp.prenom} ${emp.nom}` : 'Salarié',
+        montant_ht: updated.salaire_brut,
+        tva: 0,
+        montant_ttc: updated.salaire_brut,
+        mode_paiement: emp?.mode_paiement || 'virement',
+        recurrente: true,
+        periodicite: 'mensuelle',
+        source: 'paie',
+        payroll_id: updated.id,
+        statut: 'validée',
+        valide_par: auth.user.name,
+        created_at: new Date().toISOString().split('T')[0],
+      };
+      updated = { ...updated, expense_id: expId };
+    }
+
+    const prevPayrolls = db.payrolls;
+    const prevExpenses = db.expenses;
+    const prevAuditLogs = db.auditLogs;
+    db.payrolls[idx] = updated;
+    if (autoExpense) {
+      db.expenses = [autoExpense, ...db.expenses];
+    }
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      prev.statut === 'brouillon' && nextStatus === 'validée'
+        ? 'valider'
+        : prev.statut === 'validée' && nextStatus === 'payée'
+        ? 'paiement'
+        : 'modifier',
+      'Payrolls',
+      prev.id,
+      { statut: prev.statut, net_a_payer: prev.net_a_payer },
+      { statut: updated.statut, net_a_payer: updated.net_a_payer, expense_id: updated.expense_id },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => validatePayrollWithExpenseAndAuditInDb(updated, autoExpense, auditEntry),
+      () => {
+        db.payrolls = prevPayrolls;
+        db.expenses = prevExpenses;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.payrolls[idx] });
+    res.json({ success: true, data: updated, expense: autoExpense });
+  });
+
+  app.delete('/api/payrolls/:id', enforcePermission('manage_payroll'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (String(auth.user.role || '').toLowerCase() === 'comptable') {
+      return res.status(403).json({ success: false, error: 'Le rôle comptable ne peut pas supprimer de bulletin de paie.' });
+    }
+    const target = db.payrolls.find((p) => p.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Bulletin de paie introuvable.' });
+    if (target.statut !== 'brouillon') {
+      return res.status(409).json({
+        success: false,
+        error: 'Seul un bulletin en brouillon peut être supprimé.',
+      });
+    }
+    const prevPayrolls = db.payrolls;
+    const prevAuditLogs = db.auditLogs;
+    db.payrolls = db.payrolls.filter((p) => p.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Payrolls',
+      target.id,
+      { id: target.id, employee_id: target.employee_id, mois: target.mois },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deletePayrollWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.payrolls = prevPayrolls;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Bulletin supprimé.' });
   });
 
   // Quotes (Devis)
-  app.get('/api/quotes', enforcePermission('manage_quotes', 'manage_invoices', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.quotes });
+  app.get('/api/quotes', enforcePermission('manage_quotes', 'manage_invoices', 'view_reports_exports'), (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const rows = db.quotes.filter((q) => {
+      if (statut && statut !== 'all' && q.statut !== statut) return false;
+      if (clientId && clientId !== 'all' && q.client_id !== clientId) return false;
+      if (from && q.date_emission < from) return false;
+      if (to && q.date_emission > to) return false;
+      if (search) {
+        const hay = `${q.id || ''} ${q.numero || ''} ${q.notes || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/quotes', enforcePermission('manage_quotes'), async (req, res) => {
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
@@ -1922,8 +3073,30 @@ export async function createExpressApp() {
   });
 
   // Payments (Paiements)
-  app.get('/api/payments', enforcePermission('manage_invoices', 'manage_reminders', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.payments });
+  app.get('/api/payments', enforcePermission('manage_invoices', 'manage_reminders', 'view_reports_exports'), (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const rows = db.payments.filter((p) => {
+      if (statut && statut !== 'all' && p.statut !== statut) return false;
+      if (clientId && clientId !== 'all' && p.client_id !== clientId) return false;
+      if (from && p.date_paiement < from) return false;
+      if (to && p.date_paiement > to) return false;
+      if (search) {
+        const hay = `${p.id || ''} ${p.reference || ''} ${p.invoice_id || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/payments', enforcePermission('manage_invoices'), async (req, res) => {
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
@@ -1960,8 +3133,30 @@ export async function createExpressApp() {
   });
 
   // Expenses (Charges)
-  app.get('/api/expenses', enforcePermission('manage_expenses', 'view_reports_exports'), (_req, res) => {
-    res.json({ success: true, data: db.expenses });
+  app.get('/api/expenses', enforcePermission('manage_expenses', 'view_reports_exports'), (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const categorieId = typeof req.query.categorie_id === 'string' ? req.query.categorie_id.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const rows = db.expenses.filter((e) => {
+      if (statut && statut !== 'all' && e.statut !== statut) return false;
+      if (categorieId && categorieId !== 'all' && e.categorie_id !== categorieId) return false;
+      if (from && e.date < from) return false;
+      if (to && e.date > to) return false;
+      if (search) {
+        const hay = `${e.id || ''} ${e.libelle || ''} ${e.fournisseur || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
+        : { success: true, data: page.data }
+    );
   });
   app.post('/api/expenses', enforcePermission('manage_expenses'), async (req, res) => {
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
@@ -1997,18 +3192,73 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.expenses[idx] });
   });
 
-  // Daily Reports (Rapports journaliers)
-  app.get('/api/daily-reports', requireAuth, (req, res) => {
+  // Daily Reports (Rapports journaliers) — strict ownership isolation, Drizzle queries, server-side filters
+  app.get('/api/daily-reports', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const canSeeAll =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
     const ownId = (auth.user.employee_id || '').trim();
-    const rows = canSeeAll
-      ? db.dailyReports
-      : ownId
-        ? db.dailyReports.filter((r) => r.employee_id === ownId)
-        : [];
+    if (!canSeeAll && !ownId) {
+      return res.json({ success: true, data: [] });
+    }
+    // Never allow query params to bypass ownership isolation
+    const requestedEmpId = typeof req.query.employee_id === 'string' ? req.query.employee_id.trim() : '';
+    const effectiveEmployeeId = canSeeAll ? (requestedEmpId || undefined) : ownId;
+    const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const departement = typeof req.query.departement === 'string' ? req.query.departement.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    let rows: DailyReport[];
+    try {
+      if (usePostgres && !persistOverride) {
+        rows = await listDailyReportsFromDb({
+          employeeId: effectiveEmployeeId,
+          statut: statut || undefined,
+          date: date || undefined,
+          from: from || undefined,
+          to: to || undefined,
+          departement: departement || undefined,
+          search: search || undefined,
+        });
+        if (
+          canSeeAll &&
+          !requestedEmpId &&
+          (!statut || statut === 'all') &&
+          !date &&
+          !from &&
+          !to &&
+          (!departement || departement === 'all') &&
+          !search
+        ) {
+          db.dailyReports = rows;
+        }
+      } else {
+        const empById = new Map(db.employees.map((e) => [e.id, e]));
+        const term = search.toLowerCase();
+        rows = db.dailyReports.filter((r) => {
+          if (effectiveEmployeeId && effectiveEmployeeId !== 'all' && r.employee_id !== effectiveEmployeeId) return false;
+          if (statut && statut !== 'all' && r.statut !== statut) return false;
+          if (date && r.date !== date) return false;
+          if (from && r.date < from) return false;
+          if (to && r.date > to) return false;
+          const emp = empById.get(r.employee_id);
+          if (departement && departement !== 'all' && emp?.departement !== departement) return false;
+          if (term) {
+            const hay = `${r.id || ''} ${r.blocages || ''} ${r.plan_demain || ''} ${r.lieu || ''} ${emp?.nom || ''} ${emp?.prenom || ''} ${(r.tasks || []).map((t) => t.description).join(' ')}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        });
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to list daily reports: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
     const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
     if (!page.valid) return res.status(400).json({ success: false, error: page.error });
     res.json(
@@ -2017,6 +3267,7 @@ export async function createExpressApp() {
         : { success: true, data: page.data }
     );
   });
+
   app.post('/api/daily-reports', enforcePermission('fill_daily_report'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
@@ -2037,18 +3288,53 @@ export async function createExpressApp() {
     if (requestedId && db.dailyReports.some((r) => r.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un rapport avec cet identifiant existe déjà.' });
     }
-    const report = {
+    const targetEmpId = canManageTeam ? String(body.employee_id).trim() : ownId;
+    const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+    const totalHours = round2(tasks.reduce((sum: number, t: any) => sum + (Number(t?.heures) || 0), 0));
+    const reportId = requestedId || generateNextId('REP', db.dailyReports.map((r) => r.id));
+
+    const report: DailyReport = {
       ...(body as any),
-      id: requestedId || generateNextId('REP'),
-      employee_id: canManageTeam ? String(body.employee_id).trim() : ownId,
+      id: reportId,
+      employee_id: targetEmpId,
+      date: String(body.date).trim(),
+      lieu: (body.lieu as DailyReport['lieu']) || 'bureau',
+      heures_total: body.heures_total !== undefined ? Number(body.heures_total) : totalHours,
+      blocages: sanitizeForSheet(typeof body.blocages === 'string' ? body.blocages : ''),
+      plan_demain: sanitizeForSheet(typeof body.plan_demain === 'string' ? body.plan_demain : ''),
+      statut: (body.statut as DailyReport['statut']) || 'soumis',
+      soumis_le: (body.soumis_le as string) || new Date().toISOString().replace('T', ' ').slice(0, 16),
+      tasks: tasks.map((t: any, idx: number) => ({
+        ...t,
+        id: t.id || `TSK-${Date.now().toString().slice(-4)}-${idx}`,
+        report_id: reportId,
+        description: sanitizeForSheet(typeof t.description === 'string' ? t.description : ''),
+      })),
     };
-    db.dailyReports.unshift(report);
-    const saved = await persistOrRespondError(res, () => {
-      db.dailyReports = db.dailyReports.filter((r) => r.id !== report.id);
-    });
+    const prevReports = db.dailyReports;
+    const prevAuditLogs = db.auditLogs;
+    db.dailyReports = [report, ...db.dailyReports];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'DailyReports',
+      report.id,
+      null,
+      { id: report.id, employee_id: report.employee_id, date: report.date, statut: report.statut },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertDailyReportWithAuditInDb(report, auditEntry).then(() => undefined),
+      () => {
+        db.dailyReports = prevReports;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: report });
   });
+
   app.put('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.dailyReports.findIndex((r) => r.id === req.params.id);
@@ -2070,32 +3356,168 @@ export async function createExpressApp() {
     ) {
       return res.status(403).json({ success: false, error: 'Seul un responsable peut valider ou annoter un rapport journalier.' });
     }
-    db.dailyReports[idx] = {
+    const nextTasks = Array.isArray(body.tasks) ? body.tasks : prev.tasks;
+    const updated: DailyReport = {
       ...prev,
       ...(body as any),
       id: prev.id,
-      employee_id: canManageTeam ? (body.employee_id || prev.employee_id) : prev.employee_id,
+      employee_id: canManageTeam ? String(body.employee_id || prev.employee_id) : prev.employee_id,
+      blocages: body.blocages !== undefined ? sanitizeForSheet(String(body.blocages)) : prev.blocages,
+      plan_demain: body.plan_demain !== undefined ? sanitizeForSheet(String(body.plan_demain)) : prev.plan_demain,
+      heures_total:
+        body.heures_total !== undefined
+          ? Number(body.heures_total)
+          : round2((nextTasks || []).reduce((sum: number, t: any) => sum + (Number(t?.heures) || 0), 0)),
+      valide_par:
+        canManageTeam && body.statut === 'validé' && prev.statut !== 'validé'
+          ? String(body.valide_par || auth.user.name)
+          : body.valide_par !== undefined
+          ? String(body.valide_par)
+          : prev.valide_par,
     };
-    const saved = await persistOrRespondError(res, () => {
-      db.dailyReports[idx] = prev;
-    });
+    const prevReports = db.dailyReports;
+    const prevAuditLogs = db.auditLogs;
+    db.dailyReports[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      prev.statut !== 'validé' && updated.statut === 'validé' ? 'valider' : 'modifier',
+      'DailyReports',
+      prev.id,
+      { statut: prev.statut },
+      { statut: updated.statut, commentaire_manager: updated.commentaire_manager },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertDailyReportWithAuditInDb(updated, auditEntry).then(() => undefined),
+      () => {
+        db.dailyReports = prevReports;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.dailyReports[idx] });
+    res.json({ success: true, data: updated });
   });
 
-  // Site Visits (Déplacements & visites terrain)
-  app.get('/api/site-visits', requireAuth, (req, res) => {
+  app.delete('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.dailyReports.find((r) => r.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Rapport introuvable.' });
+    const canManageTeam = hasPermission(auth.user.role, 'manage_team_reports', db.roles);
+    const ownId = (auth.user.employee_id || '').trim();
+    if (!canManageTeam && (!ownId || target.employee_id !== ownId)) {
+      return res.status(403).json({ success: false, error: 'Accès refusé à ce rapport journalier.' });
+    }
+    if (!canManageTeam && target.statut === 'validé') {
+      return res.status(409).json({ success: false, error: 'Un rapport validé ne peut pas être supprimé.' });
+    }
+    const prevReports = db.dailyReports;
+    const prevAuditLogs = db.auditLogs;
+    db.dailyReports = db.dailyReports.filter((r) => r.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'DailyReports',
+      target.id,
+      { id: target.id, employee_id: target.employee_id, date: target.date },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteDailyReportWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.dailyReports = prevReports;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Rapport supprimé.' });
+  });
+
+  // Site Visits (Déplacements & visites terrain) — strict ownership isolation & expense validation guard
+  app.get('/api/site-visits', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const canSeeAll =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
     const ownId = (auth.user.employee_id || '').trim();
-    const rows = canSeeAll
-      ? db.siteVisits
-      : ownId
-        ? db.siteVisits.filter((v) => v.employee_id === ownId)
-        : [];
+    if (!canSeeAll && !ownId) {
+      return res.json({ success: true, data: [] });
+    }
+    // Never allow query params to bypass ownership isolation
+    const requestedEmpId = typeof req.query.employee_id === 'string' ? req.query.employee_id.trim() : '';
+    const effectiveEmployeeId = canSeeAll ? (requestedEmpId || undefined) : ownId;
+    const clientId = typeof req.query.client_id === 'string' ? req.query.client_id.trim() : '';
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const departement = typeof req.query.departement === 'string' ? req.query.departement.trim() : '';
+    const resultat = typeof req.query.resultat === 'string' ? req.query.resultat.trim() : '';
+    const expenseStatut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    let rows: SiteVisit[];
+    try {
+      if (usePostgres && !persistOverride) {
+        rows = await listSiteVisitsFromDb({
+          employeeId: effectiveEmployeeId,
+          clientId: clientId || undefined,
+          date: date || undefined,
+          from: from || undefined,
+          to: to || undefined,
+          departement: departement || undefined,
+          resultat: resultat || undefined,
+          expenseStatut: expenseStatut || undefined,
+          search: search || undefined,
+        });
+        if (
+          canSeeAll &&
+          !requestedEmpId &&
+          (!clientId || clientId === 'all') &&
+          !date &&
+          !from &&
+          !to &&
+          (!departement || departement === 'all') &&
+          (!resultat || resultat === 'all') &&
+          (!expenseStatut || expenseStatut === 'all') &&
+          !search
+        ) {
+          db.siteVisits = rows;
+        }
+      } else {
+        const empById = new Map(db.employees.map((e) => [e.id, e]));
+        const term = search.toLowerCase();
+        rows = db.siteVisits.filter((v) => {
+          if (effectiveEmployeeId && effectiveEmployeeId !== 'all' && v.employee_id !== effectiveEmployeeId) return false;
+          if (clientId && clientId !== 'all' && v.client_id !== clientId) return false;
+          if (date && v.date !== date) return false;
+          if (from && v.date < from) return false;
+          if (to && v.date > to) return false;
+          if (resultat && resultat !== 'all' && v.resultat !== resultat) return false;
+          if (expenseStatut && expenseStatut !== 'all') {
+            const exps = v.expenses || [];
+            if (expenseStatut === 'validé') {
+              if (!(exps.length > 0 && exps.every((e) => e.statut === 'validé'))) return false;
+            } else if (!exps.some((e) => e.statut !== 'validé')) {
+              return false;
+            }
+          }
+          const emp = empById.get(v.employee_id);
+          if (departement && departement !== 'all' && emp?.departement !== departement) return false;
+          if (term) {
+            const hay = `${v.id || ''} ${v.motif || ''} ${v.travail_effectue || ''} ${emp?.nom || ''} ${emp?.prenom || ''}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        });
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to list site visits: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
     const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
     if (!page.valid) return res.status(400).json({ success: false, error: page.error });
     res.json(
@@ -2104,6 +3526,7 @@ export async function createExpressApp() {
         : { success: true, data: page.data }
     );
   });
+
   app.post('/api/site-visits', enforcePermission('manage_site_visits'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
@@ -2118,26 +3541,57 @@ export async function createExpressApp() {
     const canManageTeam =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles);
+    const canValidateExpenses =
+      hasPermission(auth.user.role, 'manage_expenses', db.roles) ||
+      hasPermission(auth.user.role, 'manage_invoices', db.roles);
     const ownId = (auth.user.employee_id || '').trim();
     if (!canManageTeam && (!ownId || String(body.employee_id).trim() !== ownId)) {
       return res.status(403).json({ success: false, error: 'Vous ne pouvez enregistrer que vos propres déplacements.' });
+    }
+    if (!canValidateExpenses && Array.isArray(body.expenses) && body.expenses.some((e: any) => e?.statut === 'validé')) {
+      return res.status(403).json({ success: false, error: 'Vous ne pouvez pas auto-valider vos frais de déplacement.' });
     }
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
     if (requestedId && db.siteVisits.some((v) => v.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Une visite avec cet identifiant existe déjà.' });
     }
-    const visit = {
+    const visit: SiteVisit = {
       ...(body as any),
-      id: requestedId || generateNextId('VIS'),
+      id: requestedId || generateNextId('VIS', db.siteVisits.map((v) => v.id)),
       employee_id: canManageTeam ? String(body.employee_id).trim() : ownId,
+      motif: sanitizeForSheet(typeof body.motif === 'string' ? body.motif : ''),
+      travail_effectue: sanitizeForSheet(typeof body.travail_effectue === 'string' ? body.travail_effectue : ''),
+      expenses: Array.isArray(body.expenses)
+        ? body.expenses.map((e: any) => ({
+            ...e,
+            statut: canValidateExpenses ? e.statut || 'en attente' : 'en attente',
+          }))
+        : [],
     };
-    db.siteVisits.unshift(visit);
-    const saved = await persistOrRespondError(res, () => {
-      db.siteVisits = db.siteVisits.filter((v) => v.id !== visit.id);
-    });
+    const prevVisits = db.siteVisits;
+    const prevAuditLogs = db.auditLogs;
+    db.siteVisits = [visit, ...db.siteVisits];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'SiteVisits',
+      visit.id,
+      null,
+      { id: visit.id, employee_id: visit.employee_id, client_id: visit.client_id, date: visit.date },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertSiteVisitWithAuditInDb(visit, auditEntry).then(() => undefined),
+      () => {
+        db.siteVisits = prevVisits;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: visit });
   });
+
   app.put('/api/site-visits/:id', enforcePermission('manage_site_visits'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
@@ -2151,36 +3605,217 @@ export async function createExpressApp() {
     const canManageTeam =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'manage_projects', db.roles);
+    const canValidateExpenses =
+      hasPermission(auth.user.role, 'manage_expenses', db.roles) ||
+      hasPermission(auth.user.role, 'manage_invoices', db.roles);
     const ownId = (auth.user.employee_id || '').trim();
     const prev = db.siteVisits[idx];
     if (!canManageTeam && (!ownId || prev.employee_id !== ownId)) {
       return res.status(403).json({ success: false, error: 'Accès refusé à cette visite terrain.' });
     }
-    db.siteVisits[idx] = {
+    if (!canValidateExpenses && Array.isArray(body.expenses)) {
+      const prevById = new Map((prev.expenses || []).map((e) => [e.id, e]));
+      for (const exp of body.expenses as any[]) {
+        const prevExp = prevById.get(exp?.id);
+        if (exp?.statut === 'validé' && prevExp?.statut !== 'validé') {
+          return res.status(403).json({ success: false, error: 'Seul un responsable habilité peut valider des frais de déplacement.' });
+        }
+      }
+    }
+    const updated: SiteVisit = {
       ...prev,
       ...(body as any),
       id: prev.id,
-      employee_id: canManageTeam ? (body.employee_id || prev.employee_id) : prev.employee_id,
+      employee_id: canManageTeam ? String(body.employee_id || prev.employee_id) : prev.employee_id,
+      travail_effectue:
+        body.travail_effectue !== undefined ? sanitizeForSheet(String(body.travail_effectue)) : prev.travail_effectue,
     };
-    const saved = await persistOrRespondError(res, () => {
-      db.siteVisits[idx] = prev;
-    });
+    const prevVisits = db.siteVisits;
+    const prevAuditLogs = db.auditLogs;
+    db.siteVisits[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'SiteVisits',
+      prev.id,
+      { id: prev.id },
+      { id: updated.id, resultat: updated.resultat },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertSiteVisitWithAuditInDb(updated, auditEntry).then(() => undefined),
+      () => {
+        db.siteVisits = prevVisits;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.siteVisits[idx] });
+    res.json({ success: true, data: updated });
   });
 
-  // Attendance
-  app.get('/api/attendance', requireAuth, (req, res) => {
+  app.post('/api/site-visits/:id/validate', enforcePermission('manage_expenses', 'manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
+    const prev = db.siteVisits[idx];
+    const autoExpenses: Expense[] = [];
+    const validatedExpenses = (prev.expenses || []).map((exp) => {
+      if (exp.statut !== 'validé') {
+        const expId = `EXP-${Date.now().toString().slice(-6)}-${exp.id}`;
+        const autoExp: Expense = {
+          id: expId,
+          date: prev.date,
+          categorie_id: 'CAT-008',
+          libelle: `Frais déplacement (${exp.type}) - ${prev.motif}`,
+          fournisseur: 'Indemnités collaborateur',
+          montant_ht: exp.montant,
+          tva: 0,
+          montant_ttc: exp.montant,
+          mode_paiement: 'espèces',
+          recurrente: false,
+          source: 'déplacement',
+          visit_expense_id: exp.id,
+          statut: 'validée',
+          valide_par: auth.user.name,
+        };
+        autoExpenses.push(autoExp);
+        return { ...exp, statut: 'validé' as const, expense_id: expId };
+      }
+      return exp;
+    });
+    const updated: SiteVisit = { ...prev, expenses: validatedExpenses };
+    const prevVisits = db.siteVisits;
+    const prevExpenses = db.expenses;
+    const prevAuditLogs = db.auditLogs;
+    db.siteVisits[idx] = updated;
+    if (autoExpenses.length > 0) {
+      db.expenses = [...autoExpenses, ...db.expenses];
+    }
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'valider',
+      'SiteVisits',
+      prev.id,
+      null,
+      { expensesCreated: autoExpenses.length },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => validateSiteVisitWithExpensesAndAuditInDb(updated, autoExpenses, auditEntry),
+      () => {
+        db.siteVisits = prevVisits;
+        db.expenses = prevExpenses;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, data: updated, expenses: autoExpenses });
+  });
+
+  app.delete('/api/site-visits/:id', enforcePermission('manage_site_visits'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.siteVisits.find((v) => v.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
+    const canManageTeam =
+      hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
+      hasPermission(auth.user.role, 'manage_projects', db.roles);
+    const ownId = (auth.user.employee_id || '').trim();
+    if (!canManageTeam && (!ownId || target.employee_id !== ownId)) {
+      return res.status(403).json({ success: false, error: 'Accès refusé à cette visite terrain.' });
+    }
+    const prevVisits = db.siteVisits;
+    const prevAuditLogs = db.auditLogs;
+    db.siteVisits = db.siteVisits.filter((v) => v.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'SiteVisits',
+      target.id,
+      { id: target.id, employee_id: target.employee_id, date: target.date },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteSiteVisitWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.siteVisits = prevVisits;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Visite supprimée.' });
+  });
+
+  // Attendance (Présence & pointage) — strict ownership isolation, batch upsert, server-side filters
+  app.get('/api/attendance', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const canSeeAll =
       hasPermission(auth.user.role, 'manage_team_reports', db.roles) ||
       hasPermission(auth.user.role, 'view_reports_exports', db.roles);
     const ownId = (auth.user.employee_id || '').trim();
-    const rows = canSeeAll
-      ? db.attendanceRecords
-      : ownId
-        ? db.attendanceRecords.filter((a) => a.employee_id === ownId)
-        : [];
+    if (!canSeeAll && !ownId) {
+      return res.json({ success: true, data: [] });
+    }
+    // Never allow query params to bypass ownership isolation
+    const requestedEmpId = typeof req.query.employee_id === 'string' ? req.query.employee_id.trim() : '';
+    const effectiveEmployeeId = canSeeAll ? (requestedEmpId || undefined) : ownId;
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : (typeof req.query.statut === 'string' ? req.query.statut.trim() : '');
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const departement = typeof req.query.departement === 'string' ? req.query.departement.trim() : '';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+
+    let rows: AttendanceRecord[];
+    try {
+      if (usePostgres && !persistOverride) {
+        rows = await listAttendanceFromDb({
+          employeeId: effectiveEmployeeId,
+          status: status || undefined,
+          date: date || undefined,
+          from: from || undefined,
+          to: to || undefined,
+          departement: departement || undefined,
+          search: search || undefined,
+        });
+        if (
+          canSeeAll &&
+          !requestedEmpId &&
+          (!status || status === 'all') &&
+          !date &&
+          !from &&
+          !to &&
+          (!departement || departement === 'all') &&
+          !search
+        ) {
+          db.attendanceRecords = rows;
+        }
+      } else {
+        const empById = new Map(db.employees.map((e) => [e.id, e]));
+        const term = search.toLowerCase();
+        rows = db.attendanceRecords.filter((a) => {
+          if (effectiveEmployeeId && effectiveEmployeeId !== 'all' && a.employee_id !== effectiveEmployeeId) return false;
+          if (status && status !== 'all' && a.status !== status) return false;
+          if (date && a.date !== date) return false;
+          if (from && a.date < from) return false;
+          if (to && a.date > to) return false;
+          const emp = empById.get(a.employee_id);
+          if (departement && departement !== 'all' && emp?.departement !== departement) return false;
+          if (term) {
+            const hay = `${a.note || ''} ${emp?.nom || ''} ${emp?.prenom || ''} ${emp?.matricule || ''} ${emp?.departement || ''}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        });
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to list attendance: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
     const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
     if (!page.valid) return res.status(400).json({ success: false, error: page.error });
     res.json(
@@ -2189,7 +3824,75 @@ export async function createExpressApp() {
         : { success: true, data: page.data }
     );
   });
+
+  app.post('/api/attendance/batch', enforcePermission('manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const rawEntries = body.entries;
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+      return res.status(400).json({ success: false, error: 'La liste entries est obligatoire.' });
+    }
+    if (rawEntries.length > 500) {
+      return res.status(400).json({ success: false, error: 'Maximum 500 pointages par lot.' });
+    }
+    const cleanEntries: GroupAttendanceEntry[] = [];
+    for (const raw of rawEntries) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return res.status(400).json({ success: false, error: 'Entrée de pointage invalide.' });
+      }
+      const entryObj = stripDangerousKeys(raw as Record<string, unknown>);
+      const statusValue = entryObj.status || entryObj.statut;
+      if (!entryObj.employee_id || !entryObj.date || !statusValue) {
+        return res.status(400).json({ success: false, error: 'employee_id, date et status sont obligatoires pour chaque entrée.' });
+      }
+      const validCheck = validateAttendanceFields(entryObj);
+      if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+      cleanEntries.push({
+        employee_id: String(entryObj.employee_id).trim(),
+        date: String(entryObj.date).trim(),
+        status: statusValue as GroupAttendanceEntry['status'],
+        check_in: typeof entryObj.check_in === 'string' && entryObj.check_in.trim() ? entryObj.check_in.trim() : undefined,
+        note: typeof entryObj.note === 'string' ? entryObj.note : undefined,
+      });
+    }
+
+    const result = upsertGroupAttendanceBatch(
+      db.attendanceRecords,
+      cleanEntries,
+      auth.user.name || auth.user.email || 'Admin'
+    );
+    const touchedKeys = new Set(cleanEntries.map((e) => `${e.employee_id}::${e.date}`));
+    const touchedRecords = result.records.filter((r) => touchedKeys.has(`${r.employee_id}::${r.date}`));
+    const prevAttendance = db.attendanceRecords;
+    const prevAuditLogs = db.auditLogs;
+    db.attendanceRecords = result.records;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Attendance',
+      cleanEntries[0]?.date || 'BATCH',
+      null,
+      { count: cleanEntries.length, created: result.created, updated: result.updated },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertAttendanceBatchWithAuditInDb(touchedRecords, auditEntry),
+      () => {
+        db.attendanceRecords = prevAttendance;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({
+      success: true,
+      data: touchedRecords,
+      summary: { created: result.created, updated: result.updated },
+    });
+  });
+
   app.post('/api/attendance', enforcePermission('manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const statusValue = body.status || body.statut;
     if (!body.employee_id || !body.date || !statusValue) {
@@ -2200,44 +3903,129 @@ export async function createExpressApp() {
     const normalizedRecord = {
       ...(body as any),
       status: statusValue,
+      marked_by: auth.user.name || auth.user.email || 'Admin',
+      marked_at: new Date().toISOString().replace('T', ' ').slice(0, 16),
     };
     const existingIdx = db.attendanceRecords.findIndex(
       (r) => r.employee_id === body.employee_id && r.date === body.date
     );
+    const prevAttendance = db.attendanceRecords;
+    const prevAuditLogs = db.auditLogs;
     if (existingIdx >= 0) {
       const prev = db.attendanceRecords[existingIdx];
-      db.attendanceRecords[existingIdx] = {
-        ...prev,
-        ...normalizedRecord,
-        id: prev.id,
-      };
-      const saved = await persistOrRespondError(res, () => {
-        db.attendanceRecords[existingIdx] = prev;
-      });
+      const updated: AttendanceRecord = { ...prev, ...normalizedRecord, id: prev.id };
+      db.attendanceRecords = prevAttendance.map((r, i) => (i === existingIdx ? updated : r));
+      const auditEntry = appendServerAudit(
+        { id: auth.user.id, name: auth.user.name },
+        'modifier',
+        'Attendance',
+        updated.id,
+        { status: prev.status },
+        { status: updated.status },
+        req.ip || 'server'
+      );
+      const saved = await runDrizzleMutationOrRespondError(
+        res,
+        () => upsertAttendanceWithAuditInDb(updated, auditEntry).then(() => undefined),
+        () => {
+          db.attendanceRecords = prevAttendance;
+          db.auditLogs = prevAuditLogs;
+        }
+      );
       if (!saved) return;
-      return res.json({ success: true, data: db.attendanceRecords[existingIdx] });
+      return res.json({ success: true, data: updated });
     }
-    const record = { ...normalizedRecord, id: body.id || generateNextId('ATT') };
-    db.attendanceRecords.unshift(record);
-    const saved = await persistOrRespondError(res, () => {
-      db.attendanceRecords = db.attendanceRecords.filter((r) => r.id !== record.id);
-    });
+    const record: AttendanceRecord = {
+      ...normalizedRecord,
+      id: (typeof body.id === 'string' && body.id.trim()) || generateNextId('ATT', db.attendanceRecords.map((a) => a.id)),
+    };
+    db.attendanceRecords = [record, ...db.attendanceRecords];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Attendance',
+      record.id,
+      null,
+      { id: record.id, employee_id: record.employee_id, date: record.date, status: record.status },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertAttendanceWithAuditInDb(record, auditEntry).then(() => undefined),
+      () => {
+        db.attendanceRecords = prevAttendance;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: record });
   });
+
   app.put('/api/attendance/:id', enforcePermission('manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.attendanceRecords.findIndex((r) => r.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Pointage introuvable.' });
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateAttendanceFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.attendanceRecords[idx];
-    db.attendanceRecords[idx] = { ...prev, ...(body as any), id: prev.id };
-    const saved = await persistOrRespondError(res, () => {
-      db.attendanceRecords[idx] = prev;
-    });
+    const updated: AttendanceRecord = {
+      ...prev,
+      ...(body as any),
+      status: (body.status || body.statut || prev.status) as AttendanceRecord['status'],
+      id: prev.id,
+      marked_by: auth.user.name || auth.user.email || prev.marked_by,
+    };
+    const prevAttendance = db.attendanceRecords;
+    const prevAuditLogs = db.auditLogs;
+    db.attendanceRecords[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Attendance',
+      prev.id,
+      { status: prev.status },
+      { status: updated.status },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertAttendanceWithAuditInDb(updated, auditEntry).then(() => undefined),
+      () => {
+        db.attendanceRecords = prevAttendance;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.attendanceRecords[idx] });
+    res.json({ success: true, data: updated });
+  });
+
+  app.delete('/api/attendance/:id', enforcePermission('manage_team_reports'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.attendanceRecords.find((r) => r.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Pointage introuvable.' });
+    const prevAttendance = db.attendanceRecords;
+    const prevAuditLogs = db.auditLogs;
+    db.attendanceRecords = db.attendanceRecords.filter((r) => r.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Attendance',
+      target.id,
+      { id: target.id, employee_id: target.employee_id, date: target.date },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteAttendanceWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.attendanceRecords = prevAttendance;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Pointage supprimé.' });
   });
 
   // Settings (full config restricted to manage_settings; non-sensitive display subset on /public)

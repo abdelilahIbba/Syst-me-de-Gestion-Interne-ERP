@@ -335,6 +335,7 @@ export async function saveDatabaseToPostgres(state: PersistedDatabase): Promise<
         prenom: e.prenom,
         email: e.email || '',
         poste: e.poste || '',
+        departement: e.departement || '',
         statut: e.statut || 'actif',
         salaireBrutBase: Number(e.salaire_brut_base) || 0,
         salaireNetBase: Number(e.salaire_net_base) || 0,

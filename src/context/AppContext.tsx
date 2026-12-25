@@ -30,30 +30,23 @@ import {
   PermissionKey,
 } from '../types';
 import {
-  initialClients,
   initialContracts,
-  initialDailyReports,
-  initialAttendanceRecords,
   initialEmployeeHistory,
   initialEmployees,
   initialExpenseCategories,
   initialExpenses,
   initialInvoices,
   initialPayments,
-  initialPayrolls,
   initialProjects,
   initialQuotes,
   initialSettings,
-  initialSiteVisits,
   initialUsers,
   initialAuditLogs,
   initialRoles,
 } from '../data/mockData';
 import {
   PayrollVariableUpdates,
-  buildMonthlyPayrollBatch,
   calculateInvoiceTotals,
-  recalculatePayrollRecord,
   round2,
   sanitizeForSheet,
   validatePaymentAmount,
@@ -142,6 +135,16 @@ interface AppContextType {
   employees: Employee[];
   employeeHistory: EmployeeHistory[];
   payrolls: Payroll[];
+  payrollTotals: {
+    count: number;
+    salaire_brut: number;
+    cnss_salarie: number;
+    amo: number;
+    ir: number;
+    net_a_payer: number;
+  } | null;
+  reloadEmployees: (filter?: { search?: string; statut?: string; departement?: string }) => Promise<void>;
+  reloadPayrolls: (filter?: { mois?: string; statut?: string; search?: string; departement?: string }) => Promise<void>;
   addEmployee: (emp: Omit<Employee, 'id'>) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
   updateEmployee: (
     id: string,
@@ -151,27 +154,51 @@ interface AppContextType {
   deactivateEmployee: (id: string) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
   reactivateEmployee: (id: string) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
   deleteEmployee: (id: string) => Promise<{ success: boolean; error?: string }>;
-  generateMonthlyPayroll: (monthStr: string) => { created: number; updated: number; preserved: number };
+  generateMonthlyPayroll: (
+    monthStr: string
+  ) => Promise<{ success: boolean; error?: string; created: number; updated: number; preserved: number }>;
   updatePayroll: (
     payrollId: string,
     updates: PayrollVariableUpdates
-  ) => { success: boolean; error?: string; payroll?: Payroll };
-  validatePayroll: (payrollId: string) => void;
-  markPayrollPaid: (payrollId: string) => void;
+  ) => Promise<{ success: boolean; error?: string; payroll?: Payroll }>;
+  validatePayroll: (payrollId: string) => Promise<{ success: boolean; error?: string }>;
+  markPayrollPaid: (payrollId: string) => Promise<{ success: boolean; error?: string }>;
 
   // Clients, Projects, Contracts
   clients: Client[];
+  clientsLoading: boolean;
+  clientsError: string | null;
+  reloadClients: (filter?: { search?: string; statut?: string }) => Promise<void>;
   projects: Project[];
   contracts: Contract[];
-  addClient: (client: Omit<Client, 'id' | 'code_client'>) => { success: boolean; error?: string; client?: Client };
-  updateClient: (id: string, client: Partial<Client>) => { success: boolean; error?: string };
-  deleteClient: (id: string) => { success: boolean; error?: string };
-  importClients: (items: Omit<Client, 'id' | 'code_client'>[]) => { imported: number; skipped: number; clients: Client[] };
-  addProject: (proj: Omit<Project, 'id'>) => Project;
-  updateProject: (id: string, proj: Partial<Project>) => void;
-  addContract: (contract: Omit<Contract, 'id' | 'numero_contrat'>) => Contract;
-  updateContract: (id: string, contract: Partial<Contract>) => void;
-  runRecurringMaintenanceBilling: () => number;
+  addClient: (
+    client: Omit<Client, 'id' | 'code_client'>
+  ) => Promise<{ success: boolean; error?: string; client?: Client }>;
+  updateClient: (
+    id: string,
+    client: Partial<Client>
+  ) => Promise<{ success: boolean; error?: string; client?: Client }>;
+  deleteClient: (id: string) => Promise<{ success: boolean; error?: string }>;
+  importClients: (
+    items: Omit<Client, 'id' | 'code_client'>[]
+  ) => Promise<{ success: boolean; imported: number; skipped: number; clients: Client[]; error?: string }>;
+  addProject: (
+    proj: Omit<Project, 'id'>
+  ) => Promise<{ success: boolean; error?: string; project?: Project }>;
+  updateProject: (
+    id: string,
+    proj: Partial<Project>
+  ) => Promise<{ success: boolean; error?: string; project?: Project }>;
+  deleteProject: (id: string) => Promise<{ success: boolean; error?: string }>;
+  addContract: (
+    contract: Omit<Contract, 'id' | 'numero_contrat'>
+  ) => Promise<{ success: boolean; error?: string; contract?: Contract }>;
+  updateContract: (
+    id: string,
+    contract: Partial<Contract>
+  ) => Promise<{ success: boolean; error?: string; contract?: Contract }>;
+  deleteContract: (id: string) => Promise<{ success: boolean; error?: string }>;
+  runRecurringMaintenanceBilling: () => Promise<{ count: number; error?: string }>;
 
   // Invoices, Quotes, Payments
   invoices: Invoice[];
@@ -195,11 +222,23 @@ interface AppContextType {
   dailyReports: DailyReport[];
   attendanceRecords: AttendanceRecord[];
   siteVisits: SiteVisit[];
-  saveDailyReport: (report: Partial<DailyReport> & { employee_id: string; date: string }) => DailyReport;
-  validateDailyReport: (reportId: string, comment?: string) => void;
-  markGroupAttendance: (entries: GroupAttendanceEntry[]) => { created: number; updated: number };
-  saveSiteVisit: (visit: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }) => SiteVisit;
-  validateSiteVisit: (visitId: string) => void;
+  reloadDailyReports: (filter?: { date?: string; from?: string; to?: string; statut?: string; search?: string; departement?: string; employee_id?: string }) => Promise<void>;
+  reloadAttendance: (filter?: { date?: string; from?: string; to?: string; status?: string; search?: string; departement?: string; employee_id?: string }) => Promise<void>;
+  reloadSiteVisits: (filter?: { date?: string; from?: string; to?: string; statut?: string; resultat?: string; search?: string; departement?: string; client_id?: string }) => Promise<void>;
+  saveDailyReport: (
+    report: Partial<DailyReport> & { employee_id: string; date: string }
+  ) => Promise<{ success: boolean; report?: DailyReport; error?: string }>;
+  validateDailyReport: (
+    reportId: string,
+    comment?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  markGroupAttendance: (
+    entries: GroupAttendanceEntry[]
+  ) => Promise<{ success: boolean; created: number; updated: number; error?: string }>;
+  saveSiteVisit: (
+    visit: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }
+  ) => Promise<{ success: boolean; visit?: SiteVisit; error?: string }>;
+  validateSiteVisit: (visitId: string) => Promise<{ success: boolean; error?: string }>;
 
   // Google Sheets & server persistence integration state
   sheetsSyncStatus: 'synced' | 'syncing' | 'error';
@@ -209,6 +248,26 @@ interface AppContextType {
   syncWithGoogleSheets: () => Promise<void>;
   offlineQueueCount: number;
   setOfflineQueueCount: (count: number) => void;
+  queryList: <T = any>(
+    endpoint: string,
+    params?: Record<string, string | number | undefined | null>
+  ) => Promise<{
+    ok: boolean;
+    data: T[];
+    total?: number;
+    totalsOnly?: boolean;
+    totals?: {
+      count: number;
+      salaire_brut: number;
+      cnss_salarie: number;
+      amo: number;
+      ir: number;
+      net_a_payer: number;
+    };
+    error?: string;
+  }>;
+  syncError: string | null;
+  clearSyncError: () => void;
   triggerOfflineSync: () => void;
 }
 
@@ -238,8 +297,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [employeeHistory, setEmployeeHistory] = useState<EmployeeHistory[]>([]);
   const [payrolls, setPayrolls] = useState<Payroll[]>([]);
+  const [payrollTotals, setPayrollTotals] = useState<{
+    count: number;
+    salaire_brut: number;
+    cnss_salarie: number;
+    amo: number;
+    ir: number;
+    net_a_payer: number;
+  } | null>(null);
 
   const [clients, setClients] = useState<Client[]>([]);
+  const [clientsLoading, setClientsLoading] = useState<boolean>(false);
+  const [clientsError, setClientsError] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   const [contracts, setContracts] = useState<Contract[]>([]);
 
@@ -263,6 +332,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<{ tone: 'error' | 'waitlist'; message: string } | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const clearSyncError = () => setSyncError(null);
   const skipNextSyncRef = useRef<boolean>(true);
   const refreshInFlightRef = useRef<boolean>(false);
   const lastRefreshTimeRef = useRef<number>(0);
@@ -354,6 +425,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setEmployeeHistory(Array.isArray(snap.employeeHistory) ? snap.employeeHistory : []);
       setPayrolls(Array.isArray(snap.payrolls) ? snap.payrolls : []);
       setClients(Array.isArray(snap.clients) ? snap.clients : []);
+      setClientsError(null);
       setProjects(Array.isArray(snap.projects) ? snap.projects : []);
       setContracts(Array.isArray(snap.contracts) ? snap.contracts : []);
       setInvoices(Array.isArray(snap.invoices) ? snap.invoices : []);
@@ -366,6 +438,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSiteVisits(Array.isArray(snap.siteVisits) ? snap.siteVisits : []);
       if (snap.counters) setCounters(snap.counters);
       setIsHydrated(true);
+    }
+
+    const canReadClients = [
+      'manage_clients',
+      'manage_projects',
+      'manage_contracts',
+      'manage_invoices',
+      'manage_quotes',
+      'manage_reminders',
+      'manage_site_visits',
+    ].some((p) => hasPermission(roleKey, p as PermissionKey, activeRoles));
+    if (canReadClients) {
+      setClientsLoading(true);
+      setClientsError(null);
+      try {
+        const clientsRes = await apiRequest<{ data?: Client[] }>('/api/clients', { method: 'GET' }, token);
+        if (clientsRes.ok && Array.isArray(clientsRes.data.data)) {
+          setClients(clientsRes.data.data);
+        } else {
+          setClientsError(clientsRes.data.error || 'Impossible de charger la liste des clients.');
+        }
+      } catch {
+        setClientsError('Erreur réseau lors du chargement des clients.');
+      } finally {
+        setClientsLoading(false);
+      }
+    } else {
+      setClients([]);
+      setClientsError(null);
     }
   };
 
@@ -383,11 +484,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const can = (perm: PermissionKey) => hasPermission(currentUser.role, perm, roles);
 
       if (can('manage_settings')) payload.settings = settings;
-      // Note: employees & employeeHistory persist directly via /api/employees REST endpoints
-      if (can('manage_payroll')) payload.payrolls = payrolls;
-      if (can('manage_clients')) payload.clients = clients;
-      if (can('manage_projects')) payload.projects = projects;
-      if (can('manage_contracts')) payload.contracts = contracts;
+      // Note: employees, employeeHistory, clients, projects, contracts, payrolls,
+      // dailyReports, attendanceRecords, and siteVisits persist directly via REST endpoints
       if (can('manage_invoices')) {
         payload.invoices = invoices;
         payload.payments = payments;
@@ -398,21 +496,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         payload.expenses = expenses;
         payload.expenseCategories = expenseCategories;
       }
-      if (can('fill_daily_report')) payload.dailyReports = dailyReports;
-      if (can('manage_team_reports')) payload.attendanceRecords = attendanceRecords;
-      if (can('manage_site_visits')) payload.siteVisits = siteVisits;
 
       if (Object.keys(payload).length === 0) {
         pendingSyncWriteRef.current = false;
         return;
       }
       try {
-        await apiRequest('/api/erp/sync', {
+        const res = await apiRequest('/api/erp/sync', {
           method: 'PUT',
           body: JSON.stringify(payload),
         });
+        if (!res.ok || !res.data?.success) {
+          const msg = res.data?.error || `Échec de synchronisation serveur (HTTP ${res.status}).`;
+          setSyncError(msg);
+        } else {
+          setSyncError(null);
+        }
       } catch {
-        // Keep UI responsive; manual sync surfaces connectivity issues
+        setSyncError('Impossible de joindre le serveur pour enregistrer les modifications.');
       } finally {
         pendingSyncWriteRef.current = false;
       }
@@ -429,18 +530,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     currentUser.role,
     roles,
     settings,
-    payrolls,
-    clients,
-    projects,
-    contracts,
     invoices,
     quotes,
     payments,
     expenses,
     expenseCategories,
-    dailyReports,
-    attendanceRecords,
-    siteVisits,
     counters,
   ]);
 
@@ -1079,281 +1173,411 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
-  const generateMonthlyPayroll = (monthStr: string) => {
-    // RH-4: Génération / rafraîchissement de la paie mensuelle sans écraser les bulletins validés/payés
-    // ni les primes/heures sup/avances/retenues déjà saisies sur les brouillons.
-    const result = buildMonthlyPayrollBatch({
-      monthStr,
-      employees,
-      siteVisits,
-      existingPayrolls: payrolls,
-      settings,
-    });
-
-    setPayrolls(result.payrolls);
-    logAction('créer', 'Payrolls', monthStr, null, {
-      created: result.created,
-      updated: result.updated,
-      preserved: result.preserved,
-    });
-
-    return {
-      created: result.created,
-      updated: result.updated,
-      preserved: result.preserved,
-    };
+  const reloadEmployees = async (filter?: {
+    search?: string;
+    statut?: string;
+    departement?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+    if (filter?.departement && filter.departement !== 'all') params.set('departement', filter.departement);
+    const qs = params.toString();
+    const res = await apiRequest<{ data?: Employee[] }>(
+      `/api/employees${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+    if (res.ok && Array.isArray(res.data.data)) {
+      setEmployees(res.data.data);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger les employés.');
+    }
   };
 
-  const updatePayroll = (payrollId: string, updates: PayrollVariableUpdates) => {
-    const target = payrolls.find((p) => p.id === payrollId);
-    if (!target) {
-      return { success: false, error: 'Bulletin introuvable.' };
+  const reloadPayrolls = async (filter?: {
+    mois?: string;
+    statut?: string;
+    search?: string;
+    departement?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.mois && filter.mois !== 'all') params.set('mois', filter.mois);
+    if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+    if (filter?.departement && filter.departement !== 'all') params.set('departement', filter.departement);
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    const qs = params.toString();
+    const res = await apiRequest<{
+      data?: Payroll[];
+      totals?: {
+        count: number;
+        salaire_brut: number;
+        cnss_salarie: number;
+        amo: number;
+        ir: number;
+        net_a_payer: number;
+      };
+    }>(`/api/payrolls${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    if (res.ok && Array.isArray(res.data.data)) {
+      setPayrolls(res.data.data);
+      if (res.data.totals) setPayrollTotals(res.data.totals);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger la paie.');
     }
-    const emp = employees.find((e) => e.id === target.employee_id);
-    const res = recalculatePayrollRecord({
-      payroll: target,
-      employee: emp,
-      updates,
-      settings,
-    });
-    if (!res.success || !res.payroll) {
-      return res;
-    }
+  };
 
-    const updatedPayroll = res.payroll;
+  const generateMonthlyPayroll = async (monthStr: string) => {
+    const res = await apiRequest<{
+      data?: Payroll[];
+      summary?: { created: number; updated: number; preserved: number };
+    }>('/api/payrolls/generate', {
+      method: 'POST',
+      body: JSON.stringify({ mois: monthStr }),
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Échec de génération de la paie.';
+      setSyncError(msg);
+      return { success: false, error: msg, created: 0, updated: 0, preserved: 0 };
+    }
+    const generated = Array.isArray(res.data.data) ? res.data.data : [];
+    setPayrolls((prev) => [
+      ...generated,
+      ...prev.filter((p) => p.mois !== monthStr),
+    ]);
+    const summary = res.data.summary || { created: 0, updated: 0, preserved: 0 };
+    return { success: true, ...summary };
+  };
+
+  const updatePayroll = async (payrollId: string, updates: PayrollVariableUpdates) => {
+    const res = await apiRequest<{ data?: Payroll }>(`/api/payrolls/${encodeURIComponent(payrollId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de mise à jour du bulletin.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updatedPayroll = res.data.data;
     setPayrolls((prev) => prev.map((p) => (p.id === payrollId ? updatedPayroll : p)));
-    logAction('modifier', 'Payrolls', payrollId, target, updatedPayroll);
     return { success: true, payroll: updatedPayroll };
   };
 
-  const validatePayroll = (payrollId: string) => {
-    // RH-6 & CH-3: Brouillon -> validée -> payée. À la validation, une ligne Expenses (catégorie Salaires)
-    // est créée automatiquement (source = paie, payroll_id)
-    const target = payrolls.find((p) => p.id === payrollId);
-    if (!target || target.statut !== 'brouillon') return;
-
-    const emp = employees.find((e) => e.id === target.employee_id);
-    const expId = `EXP-${Date.now().toString().slice(-6)}`;
-
-    // Create automatic Expense
-    const autoExpense: Expense = {
-      id: expId,
-      date: new Date().toISOString().split('T')[0],
-      categorie_id: 'CAT-001', // Salaires
-      libelle: `Salaire ${target.mois} - ${emp ? emp.prenom + ' ' + emp.nom : target.employee_id}`,
-      fournisseur: emp ? `${emp.prenom} ${emp.nom}` : 'Salarié',
-      montant_ht: target.salaire_brut,
-      tva: 0,
-      montant_ttc: target.salaire_brut,
-      mode_paiement: emp?.mode_paiement || 'virement',
-      recurrente: true,
-      periodicite: 'mensuelle',
-      source: 'paie',
-      payroll_id: target.id,
-      statut: 'validée',
-      valide_par: currentUser.name,
-      created_at: new Date().toISOString().split('T')[0],
-    };
-
-    setExpenses((prev) => [autoExpense, ...prev]);
-
-    setPayrolls((prev) =>
-      prev.map((p) => (p.id === payrollId ? { ...p, statut: 'validée', expense_id: expId } : p))
+  const validatePayroll = async (payrollId: string) => {
+    const res = await apiRequest<{ data?: Payroll; expense?: Expense | null }>(
+      `/api/payrolls/${encodeURIComponent(payrollId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ statut: 'validée' }),
+      }
     );
-
-    logAction('valider', 'Payrolls', payrollId, target, { statut: 'validée', expense_id: expId });
-  };
-
-  const markPayrollPaid = (payrollId: string) => {
-    setPayrolls((prev) =>
-      prev.map((p) =>
-        p.id === payrollId
-          ? { ...p, statut: 'payée', date_paiement: new Date().toISOString().split('T')[0] }
-          : p
-      )
-    );
-    logAction('paiement', 'Payrolls', payrollId, null, { statut: 'payée' });
-  };
-
-  // Clients, Projects, Contracts
-  const addClient = (clientData: Omit<Client, 'id' | 'code_client'>) => {
-    // CL-1: Détection des doublons (ICE, nom)
-    const normalizedName = clientData.raison_sociale.trim().toLowerCase();
-    const existingName = clients.find(
-      (c) => c.raison_sociale.trim().toLowerCase() === normalizedName
-    );
-    if (existingName) {
-      return { success: false, error: `Un client nommé "${clientData.raison_sociale}" existe déjà.` };
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de validation du bulletin.';
+      setSyncError(msg);
+      return { success: false, error: msg };
     }
-
-    if (clientData.ice && clientData.ice !== '000000000000000') {
-      const existingIce = clients.find((c) => c.ice === clientData.ice);
-      if (existingIce) {
-        return { success: false, error: `Un client avec le numéro ICE ${clientData.ice} existe déjà (${existingIce.raison_sociale}).` };
-      }
+    const updated = res.data.data;
+    setPayrolls((prev) => prev.map((p) => (p.id === payrollId ? updated : p)));
+    if (res.data.expense) {
+      const autoExp = res.data.expense;
+      setExpenses((prev) => [autoExp, ...prev.filter((e) => e.id !== autoExp.id)]);
     }
-
-    const code = 'CLI-' + clientData.raison_sociale.slice(0, 8).toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const newClient: Client = {
-      ...clientData,
-      id: `CLI-${Date.now().toString().slice(-5)}`,
-      code_client: code,
-      raison_sociale: sanitizeForSheet(clientData.raison_sociale),
-      contact_nom: sanitizeForSheet(clientData.contact_nom),
-      date_creation: new Date().toISOString().split('T')[0],
-    };
-    setClients((prev) => [newClient, ...prev]);
-    logAction('créer', 'Clients', newClient.id, null, newClient);
-    return { success: true, client: newClient };
-  };
-
-  const updateClient = (id: string, clientUpdates: Partial<Client>): { success: boolean; error?: string } => {
-    const target = clients.find((c) => c.id === id);
-    if (!target) {
-      return { success: false, error: 'Client introuvable.' };
-    }
-
-    if (clientUpdates.raison_sociale !== undefined) {
-      const normalizedName = clientUpdates.raison_sociale.trim().toLowerCase();
-      if (!normalizedName) {
-        return { success: false, error: 'La raison sociale est obligatoire.' };
-      }
-      const dupName = clients.find(
-        (c) => c.id !== id && c.raison_sociale.trim().toLowerCase() === normalizedName
-      );
-      if (dupName) {
-        return { success: false, error: `Un client nommé "${clientUpdates.raison_sociale}" existe déjà.` };
-      }
-    }
-
-    if (clientUpdates.ice !== undefined) {
-      const trimmedIce = clientUpdates.ice.trim();
-      if (trimmedIce && trimmedIce !== '000000000000000') {
-        const dupIce = clients.find((c) => c.id !== id && c.ice.trim() === trimmedIce);
-        if (dupIce) {
-          return { success: false, error: `Un client avec le numéro ICE ${trimmedIce} existe déjà (${dupIce.raison_sociale}).` };
-        }
-      }
-    }
-
-    const sanitizedUpdates: Partial<Client> = {
-      ...clientUpdates,
-      ...(clientUpdates.raison_sociale !== undefined
-        ? { raison_sociale: sanitizeForSheet(clientUpdates.raison_sociale.trim()) }
-        : {}),
-      ...(clientUpdates.contact_nom !== undefined
-        ? { contact_nom: sanitizeForSheet(clientUpdates.contact_nom.trim()) }
-        : {}),
-    };
-
-    setClients((prev) => prev.map((c) => (c.id === id ? { ...c, ...sanitizedUpdates } : c)));
-    logAction('modifier', 'Clients', id, target, sanitizedUpdates);
     return { success: true };
   };
 
-  const deleteClient = (id: string): { success: boolean; error?: string } => {
-    const target = clients.find((c) => c.id === id);
-    if (!target) {
-      return { success: false, error: 'Client introuvable.' };
+  const markPayrollPaid = async (payrollId: string) => {
+    const res = await apiRequest<{ data?: Payroll }>(
+      `/api/payrolls/${encodeURIComponent(payrollId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          statut: 'payée',
+          date_paiement: new Date().toISOString().split('T')[0],
+        }),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec du marquage en payé.';
+      setSyncError(msg);
+      return { success: false, error: msg };
     }
+    const updated = res.data.data;
+    setPayrolls((prev) => prev.map((p) => (p.id === payrollId ? updated : p)));
+    return { success: true };
+  };
 
-    const check = canDeleteClientSafely(id, projects, contracts, invoices);
-    if (!check.allowed) {
+  const scheduleSafeRefresh = () => {
+    if (!pendingSyncWriteRef.current) {
+      void refreshAuthData();
+    }
+  };
+
+  const queryList = async <T = any>(
+    endpoint: string,
+    params?: Record<string, string | number | undefined | null>
+  ): Promise<{
+    ok: boolean;
+    data: T[];
+    total?: number;
+    totalsOnly?: boolean;
+    totals?: {
+      count: number;
+      salaire_brut: number;
+      cnss_salarie: number;
+      amo: number;
+      ir: number;
+      net_a_payer: number;
+    };
+    error?: string;
+  }> => {
+    if (!sessionToken) return { ok: false, data: [] };
+    const sp = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v === undefined || v === null) continue;
+        const s = String(v).trim();
+        if (!s || s === 'all') continue;
+        sp.set(k, s);
+      }
+    }
+    const qs = sp.toString();
+    const res = await apiRequest<{
+      data?: T[];
+      total?: number;
+      totalsOnly?: boolean;
+      totals?: {
+        count: number;
+        salaire_brut: number;
+        cnss_salarie: number;
+        amo: number;
+        ir: number;
+        net_a_payer: number;
+      };
+    }>(`${endpoint}${qs ? `?${qs}` : ''}`, { method: 'GET' });
+    if (!res.ok) {
+      return {
+        ok: false,
+        data: [],
+        error: res.data.error || 'Erreur lors du chargement des données.',
+      };
+    }
+    return {
+      ok: true,
+      data: Array.isArray(res.data.data) ? res.data.data : [],
+      total: res.data.total,
+      totalsOnly: res.data.totalsOnly,
+      totals: res.data.totals,
+    };
+  };
+
+  const reloadClients = async (filter?: { search?: string; statut?: string }): Promise<void> => {
+    if (!sessionToken) return;
+    setClientsLoading(true);
+    setClientsError(null);
+    try {
+      const params = new URLSearchParams();
+      if (filter?.search?.trim()) params.set('search', filter.search.trim());
+      if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+      const qs = params.toString();
+      const res = await apiRequest<{ data?: Client[] }>(
+        `/api/clients${qs ? `?${qs}` : ''}`,
+        { method: 'GET' }
+      );
+      if (res.ok && Array.isArray(res.data.data)) {
+        setClients(res.data.data);
+      } else {
+        setClientsError(res.data.error || 'Impossible de charger la liste des clients.');
+      }
+    } catch {
+      setClientsError('Erreur réseau lors du chargement des clients.');
+    } finally {
+      setClientsLoading(false);
+    }
+  };
+
+  // Clients, Projects, Contracts (backed directly by REST endpoints with server-side audit logs & dependency guards)
+  const addClient = async (
+    clientData: Omit<Client, 'id' | 'code_client'>
+  ): Promise<{ success: boolean; error?: string; client?: Client }> => {
+    const res = await apiRequest<{ data?: Client }>('/api/clients', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...clientData,
+        raison_sociale: clientData.raison_sociale.trim(),
+        ice: (clientData.ice || '').trim(),
+        email: (clientData.email || '').trim().toLowerCase(),
+        telephone: (clientData.telephone || '').trim(),
+      }),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer ce client.' };
+    }
+    const created = res.data.data;
+    await reloadClients();
+    scheduleSafeRefresh();
+    return { success: true, client: created };
+  };
+
+  const updateClient = async (
+    id: string,
+    clientUpdates: Partial<Client>
+  ): Promise<{ success: boolean; error?: string; client?: Client }> => {
+    const res = await apiRequest<{ data?: Client }>(`/api/clients/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(clientUpdates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier ce client.' };
+    }
+    const updated = res.data.data;
+    await reloadClients();
+    scheduleSafeRefresh();
+    return { success: true, client: updated };
+  };
+
+  const deleteClient = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/clients/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer ce client.' };
+    }
+    await reloadClients();
+    scheduleSafeRefresh();
+    return { success: true };
+  };
+
+  const importClients = async (
+    items: Omit<Client, 'id' | 'code_client'>[]
+  ): Promise<{ success: boolean; imported: number; skipped: number; clients: Client[]; error?: string }> => {
+    const res = await apiRequest<{ imported?: number; skipped?: number; data?: Client[] }>(
+      '/api/clients/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ items }),
+      }
+    );
+    if (!res.ok || !res.data.success) {
       return {
         success: false,
-        error: `Impossible de supprimer "${target.raison_sociale}" : ${check.counts.projects} projet(s), ${check.counts.contracts} contrat(s) et ${check.counts.invoices} facture(s) sont liés.`,
+        imported: 0,
+        skipped: 0,
+        clients: [],
+        error: res.data.error || "Impossible d'importer les clients.",
       };
     }
+    const created = Array.isArray(res.data.data) ? res.data.data : [];
+    if (created.length > 0) {
+      await reloadClients();
+      scheduleSafeRefresh();
+    }
+    return {
+      success: true,
+      imported: Number(res.data.imported ?? created.length),
+      skipped: Number(res.data.skipped ?? 0),
+      clients: created,
+    };
+  };
 
-    setClients((prev) => prev.filter((c) => c.id !== id));
-    logAction('supprimer', 'Clients', id, target, null);
+  const addProject = async (
+    projData: Omit<Project, 'id'>
+  ): Promise<{ success: boolean; error?: string; project?: Project }> => {
+    const res = await apiRequest<{ data?: Project }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify(projData),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer ce projet.' };
+    }
+    const created = res.data.data;
+    setProjects((prev) => [created, ...prev]);
+    scheduleSafeRefresh();
+    return { success: true, project: created };
+  };
+
+  const updateProject = async (
+    id: string,
+    projUpdates: Partial<Project>
+  ): Promise<{ success: boolean; error?: string; project?: Project }> => {
+    const res = await apiRequest<{ data?: Project }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(projUpdates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier ce projet.' };
+    }
+    const updated = res.data.data;
+    setProjects((prev) => prev.map((p) => (p.id === id ? updated : p)));
+    scheduleSafeRefresh();
+    return { success: true, project: updated };
+  };
+
+  const deleteProject = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer ce projet.' };
+    }
+    setProjects((prev) => prev.filter((p) => p.id !== id));
+    scheduleSafeRefresh();
     return { success: true };
   };
 
-  const importClients = (items: Omit<Client, 'id' | 'code_client'>[]) => {
-    const existingNames = new Set(clients.map((c) => c.raison_sociale.trim().toLowerCase()));
-    const existingIces = new Set(
-      clients.map((c) => c.ice.trim()).filter((ice) => Boolean(ice) && ice !== '000000000000000')
-    );
-
-    const stamp = Date.now().toString().slice(-6);
-    const created: Client[] = [];
-    let skipped = 0;
-
-    items.forEach((raw, idx) => {
-      const nameKey = raw.raison_sociale.trim().toLowerCase();
-      const iceTrim = raw.ice.trim();
-      const meaningfulIce = iceTrim && iceTrim !== '000000000000000' ? iceTrim : '';
-
-      if (!nameKey || existingNames.has(nameKey) || (meaningfulIce && existingIces.has(meaningfulIce))) {
-        skipped++;
-        return;
-      }
-
-      const codeSlug = raw.raison_sociale.slice(0, 6).toUpperCase().replace(/[^A-Z0-9]/g, '') || 'IMP';
-      const newClient: Client = {
-        ...raw,
-        id: `CLI-IMP-${stamp}-${idx + 1}`,
-        code_client: `CLI-${codeSlug}-${String(idx + 1).padStart(2, '0')}`,
-        raison_sociale: sanitizeForSheet(raw.raison_sociale.trim()),
-        contact_nom: sanitizeForSheet(raw.contact_nom.trim()),
-        notes: sanitizeForSheet(raw.notes || ''),
-      };
-      existingNames.add(nameKey);
-      if (meaningfulIce) existingIces.add(meaningfulIce);
-      created.push(newClient);
+  const addContract = async (
+    contractData: Omit<Contract, 'id' | 'numero_contrat'>
+  ): Promise<{ success: boolean; error?: string; contract?: Contract }> => {
+    const res = await apiRequest<{ data?: Contract; counters?: typeof counters }>('/api/contracts', {
+      method: 'POST',
+      body: JSON.stringify(contractData),
     });
-
-    if (created.length > 0) {
-      setClients((prev) => [...created, ...prev]);
-      logAction('créer', 'Clients', `IMPORT-${stamp}`, null, { imported: created.length, skipped });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de créer ce contrat.' };
     }
-
-    return { imported: created.length, skipped, clients: created };
+    const created = res.data.data;
+    setContracts((prev) => [created, ...prev]);
+    if (res.data.counters) setCounters(res.data.counters);
+    scheduleSafeRefresh();
+    return { success: true, contract: created };
   };
 
-  const addProject = (projData: Omit<Project, 'id'>) => {
-    const newProj: Project = {
-      ...projData,
-      id: `PRJ-${Date.now().toString().slice(-5)}`,
-      nom_systeme: sanitizeForSheet(projData.nom_systeme),
-    };
-    setProjects((prev) => [newProj, ...prev]);
-    logAction('créer', 'Projects', newProj.id, null, newProj);
-    return newProj;
+  const patchContractInternal = async (
+    id: string,
+    contractUpdates: Partial<Contract>,
+    refreshAfter: boolean
+  ): Promise<{ success: boolean; error?: string; contract?: Contract }> => {
+    const res = await apiRequest<{ data?: Contract }>(`/api/contracts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(contractUpdates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      return { success: false, error: res.data.error || 'Impossible de modifier ce contrat.' };
+    }
+    const updated = res.data.data;
+    setContracts((prev) => prev.map((c) => (c.id === id ? updated : c)));
+    if (refreshAfter) {
+      scheduleSafeRefresh();
+    }
+    return { success: true, contract: updated };
   };
 
-  const updateProject = (id: string, projUpdates: Partial<Project>) => {
-    const target = projects.find((p) => p.id === id);
-    if (!target) return;
-    setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, ...projUpdates } : p)));
-    logAction('modifier', 'Projects', id, target, projUpdates);
+  const updateContract = (id: string, contractUpdates: Partial<Contract>) =>
+    patchContractInternal(id, contractUpdates, true);
+
+  const deleteContract = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/contracts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      return { success: false, error: res.data.error || 'Impossible de supprimer ce contrat.' };
+    }
+    setContracts((prev) => prev.filter((c) => c.id !== id));
+    scheduleSafeRefresh();
+    return { success: true };
   };
 
-  const addContract = (contractData: Omit<Contract, 'id' | 'numero_contrat'>) => {
-    const year = new Date().getFullYear();
-    const nextVal = counters.contract + 1;
-    setCounters((prev) => ({ ...prev, contract: nextVal }));
-    const num = `CTR-${year}-${String(nextVal).padStart(3, '0')}`;
-
-    const newContract: Contract = {
-      ...contractData,
-      id: `CTR-${Date.now().toString().slice(-5)}`,
-      numero_contrat: num,
-    };
-    setContracts((prev) => [newContract, ...prev]);
-    logAction('créer', 'Contracts', newContract.id, null, newContract);
-    return newContract;
-  };
-
-  const updateContract = (id: string, contractUpdates: Partial<Contract>) => {
-    const target = contracts.find((c) => c.id === id);
-    if (!target) return;
-    setContracts((prev) => prev.map((c) => (c.id === id ? { ...c, ...contractUpdates } : c)));
-    logAction('modifier', 'Contracts', id, target, contractUpdates);
-  };
-
-  const runRecurringMaintenanceBilling = () => {
+  const runRecurringMaintenanceBilling = async (): Promise<{ count: number; error?: string }> => {
     // CL-6: Facturation récurrente automatique
     const today = new Date().toISOString().split('T')[0];
     const dueContracts = contracts.filter(
@@ -1361,7 +1585,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     let count = 0;
-    dueContracts.forEach((c) => {
+    const newDrafts: Invoice[] = [];
+    for (const c of dueContracts) {
+      // Advance next billing date via REST API first so contract updates persist reliably
+      const nextDate = new Date(c.prochaine_facturation);
+      if (c.periodicite === 'mensuelle') nextDate.setMonth(nextDate.getMonth() + 1);
+      else if (c.periodicite === 'trimestrielle') nextDate.setMonth(nextDate.getMonth() + 3);
+      else nextDate.setFullYear(nextDate.getFullYear() + 1);
+
+      const updateRes = await patchContractInternal(
+        c.id,
+        { prochaine_facturation: nextDate.toISOString().split('T')[0] },
+        false
+      );
+      if (!updateRes.success) {
+        if (newDrafts.length > 0) {
+          setInvoices((prev) => [...newDrafts, ...prev]);
+        }
+        return { count, error: updateRes.error };
+      }
+
       const client = clients.find((cl) => cl.id === c.client_id);
       const items: InvoiceItem[] = [
         {
@@ -1377,7 +1620,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ];
       const totals = calculateInvoiceTotals(items, 0, settings.default_vat_rate);
 
-      const draftInv: Invoice = {
+      newDrafts.push({
         id: `INV-${Date.now().toString().slice(-5)}-${count}`,
         numero: `BROUILLON-CTR-${c.numero_contrat}`,
         type: 'maintenance',
@@ -1396,24 +1639,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         reste_a_payer: totals.totalTtc,
         items,
         notes: `Facturation automatique générée pour le contrat ${c.numero_contrat} (${client?.raison_sociale || ''})`,
-      };
-
-      setInvoices((prev) => [draftInv, ...prev]);
-
-      // Advance next billing date
-      const nextDate = new Date(c.prochaine_facturation);
-      if (c.periodicite === 'mensuelle') nextDate.setMonth(nextDate.getMonth() + 1);
-      else if (c.periodicite === 'trimestrielle') nextDate.setMonth(nextDate.getMonth() + 3);
-      else nextDate.setFullYear(nextDate.getFullYear() + 1);
-
-      updateContract(c.id, { prochaine_facturation: nextDate.toISOString().split('T')[0] });
+      });
       count++;
-    });
+    }
 
-    if (count > 0) {
+    if (newDrafts.length > 0) {
+      setInvoices((prev) => [...newDrafts, ...prev]);
       logAction('créer', 'Invoices', 'RECURRING_BILLING', null, { invoicesCreated: count });
     }
-    return count;
+    return { count };
   };
 
   // Invoices, Quotes, Payments
@@ -1676,160 +1910,238 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     logAction('valider', 'Expenses', id, { statut: target.statut }, { statut: 'validée' });
   };
 
-  // Daily Reports & Site Visits
-  const saveDailyReport = (reportData: Partial<DailyReport> & { employee_id: string; date: string }) => {
-    const existingIndex = dailyReports.findIndex(
+  // Daily Reports, Group Attendance & Site Visits (direct REST persistence)
+  const reloadDailyReports = async (filter?: {
+    date?: string;
+    from?: string;
+    to?: string;
+    statut?: string;
+    search?: string;
+    departement?: string;
+    employee_id?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.date) params.set('date', filter.date);
+    if (filter?.from) params.set('from', filter.from);
+    if (filter?.to) params.set('to', filter.to);
+    if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+    if (filter?.departement && filter.departement !== 'all') params.set('departement', filter.departement);
+    if (filter?.employee_id && filter.employee_id !== 'all') params.set('employee_id', filter.employee_id);
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    const qs = params.toString();
+    const res = await apiRequest<{ data?: DailyReport[] }>(
+      `/api/daily-reports${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+    if (res.ok && Array.isArray(res.data.data)) {
+      setDailyReports(res.data.data);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger les rapports journaliers.');
+    }
+  };
+
+  const reloadAttendance = async (filter?: {
+    date?: string;
+    from?: string;
+    to?: string;
+    status?: string;
+    search?: string;
+    departement?: string;
+    employee_id?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.date) params.set('date', filter.date);
+    if (filter?.from) params.set('from', filter.from);
+    if (filter?.to) params.set('to', filter.to);
+    if (filter?.status && filter.status !== 'all') params.set('status', filter.status);
+    if (filter?.departement && filter.departement !== 'all') params.set('departement', filter.departement);
+    if (filter?.employee_id && filter.employee_id !== 'all') params.set('employee_id', filter.employee_id);
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    const qs = params.toString();
+    const res = await apiRequest<{ data?: AttendanceRecord[] }>(
+      `/api/attendance${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+    if (res.ok && Array.isArray(res.data.data)) {
+      setAttendanceRecords(res.data.data);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger le pointage.');
+    }
+  };
+
+  const reloadSiteVisits = async (filter?: {
+    date?: string;
+    from?: string;
+    to?: string;
+    statut?: string;
+    resultat?: string;
+    search?: string;
+    departement?: string;
+    client_id?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.date) params.set('date', filter.date);
+    if (filter?.from) params.set('from', filter.from);
+    if (filter?.to) params.set('to', filter.to);
+    if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+    if (filter?.resultat && filter.resultat !== 'all') params.set('resultat', filter.resultat);
+    if (filter?.departement && filter.departement !== 'all') params.set('departement', filter.departement);
+    if (filter?.client_id && filter.client_id !== 'all') params.set('client_id', filter.client_id);
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    const qs = params.toString();
+    const res = await apiRequest<{ data?: SiteVisit[] }>(
+      `/api/site-visits${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+    if (res.ok && Array.isArray(res.data.data)) {
+      setSiteVisits(res.data.data);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger les visites terrain.');
+    }
+  };
+
+  const saveDailyReport = async (reportData: Partial<DailyReport> & { employee_id: string; date: string }) => {
+    const existing = dailyReports.find(
       (r) => r.employee_id === reportData.employee_id && r.date === reportData.date
     );
-
-    // Calculate total hours
     const tasks = reportData.tasks || [];
     const totalHours = round2(tasks.reduce((sum, t) => sum + (Number(t.heures) || 0), 0));
-
-    let savedReport: DailyReport;
-
-    if (existingIndex >= 0) {
-      savedReport = {
-        ...dailyReports[existingIndex],
-        ...reportData,
-        heures_total: totalHours,
-        blocages: sanitizeForSheet(reportData.blocages),
-        plan_demain: sanitizeForSheet(reportData.plan_demain),
-      };
-      setDailyReports((prev) =>
-        prev.map((r, i) => (i === existingIndex ? savedReport : r))
-      );
-      logAction('modifier', 'DailyReports', savedReport.id, null, savedReport);
-    } else {
-      savedReport = {
-        id: `REP-${Date.now().toString().slice(-6)}`,
-        employee_id: reportData.employee_id,
-        date: reportData.date,
-        lieu: reportData.lieu || 'bureau',
-        heures_total: totalHours,
-        blocages: sanitizeForSheet(reportData.blocages),
-        plan_demain: sanitizeForSheet(reportData.plan_demain),
-        statut: reportData.statut || 'soumis',
-        soumis_le: new Date().toISOString().replace('T', ' ').slice(0, 16),
-        tasks: tasks.map((t, idx) => ({
-          ...t,
-          id: t.id || `TSK-${Date.now().toString().slice(-4)}-${idx}`,
-          report_id: `REP-${Date.now().toString().slice(-6)}`,
-          description: sanitizeForSheet(t.description),
-        })),
-      };
-      setDailyReports((prev) => [savedReport, ...prev]);
-      logAction('créer', 'DailyReports', savedReport.id, null, savedReport);
+    const payload = {
+      ...reportData,
+      heures_total: totalHours,
+      blocages: sanitizeForSheet(reportData.blocages),
+      plan_demain: sanitizeForSheet(reportData.plan_demain),
+      tasks: tasks.map((t, idx) => ({
+        ...t,
+        id: t.id || `TSK-${Date.now().toString().slice(-4)}-${idx}`,
+        report_id: existing?.id || '',
+        description: sanitizeForSheet(t.description),
+      })),
+    };
+    const res = existing
+      ? await apiRequest<{ data?: DailyReport }>(`/api/daily-reports/${encodeURIComponent(existing.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        })
+      : await apiRequest<{ data?: DailyReport }>('/api/daily-reports', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de l’enregistrement du rapport journalier.';
+      setSyncError(msg);
+      return { success: false, error: msg };
     }
-    return savedReport;
-  };
-
-  const validateDailyReport = (reportId: string, comment?: string) => {
+    const savedReport = res.data.data;
     setDailyReports((prev) =>
-      prev.map((r) =>
-        r.id === reportId
-          ? {
-              ...r,
-              statut: 'validé',
-              commentaire_manager: comment || r.commentaire_manager,
-              valide_par: currentUser.name,
-            }
-          : r
-      )
+      existing
+        ? prev.map((r) => (r.id === existing.id ? savedReport : r))
+        : [savedReport, ...prev]
     );
-    logAction('valider', 'DailyReports', reportId, null, { statut: 'validé', comment });
+    return { success: true, report: savedReport };
   };
 
-  const markGroupAttendance = (entries: GroupAttendanceEntry[]) => {
-    const result = upsertGroupAttendanceBatch(
-      attendanceRecords,
-      entries,
-      currentUser.name || currentUser.email || 'Admin'
-    );
-    setAttendanceRecords(result.records);
-    logAction('modifier', 'Attendance', entries[0]?.date || 'BATCH', null, {
-      count: entries.length,
-      created: result.created,
-      updated: result.updated,
-    });
-    return { created: result.created, updated: result.updated };
-  };
-
-  const saveSiteVisit = (visitData: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }) => {
-    let savedVisit: SiteVisit;
-    if (visitData.id) {
-      savedVisit = {
-        ...(siteVisits.find((v) => v.id === visitData.id)!),
-        ...visitData,
-        travail_effectue: sanitizeForSheet(visitData.travail_effectue),
-      } as SiteVisit;
-      setSiteVisits((prev) => prev.map((v) => (v.id === visitData.id ? savedVisit : v)));
-      logAction('modifier', 'SiteVisits', savedVisit.id, null, savedVisit);
-    } else {
-      const newId = `VIS-${Date.now().toString().slice(-6)}`;
-      savedVisit = {
-        id: newId,
-        report_id: visitData.report_id,
-        employee_id: visitData.employee_id,
-        client_id: visitData.client_id,
-        project_id: visitData.project_id,
-        contract_id: visitData.contract_id,
-        date: visitData.date,
-        motif: sanitizeForSheet(visitData.motif || ''),
-        heure_depart: visitData.heure_depart || '09:00',
-        heure_arrivee: visitData.heure_arrivee || '10:00',
-        heure_retour: visitData.heure_retour || '17:00',
-        travail_effectue: sanitizeForSheet(visitData.travail_effectue || ''),
-        resultat: visitData.resultat || 'résolu',
-        problemes: sanitizeForSheet(visitData.problemes),
-        materiel_utilise: sanitizeForSheet(visitData.materiel_utilise),
-        facturable: !!visitData.facturable,
-        montant_facturable: visitData.montant_facturable || 0,
-        signature_client_url: visitData.signature_client_url,
-        expenses: visitData.expenses || [],
-      };
-      setSiteVisits((prev) => [savedVisit, ...prev]);
-      logAction('créer', 'SiteVisits', newId, null, savedVisit);
-    }
-    return savedVisit;
-  };
-
-  const validateSiteVisit = (visitId: string) => {
-    // DP-4: Validation des frais de déplacement -> créent une charge automatique
-    const visit = siteVisits.find((v) => v.id === visitId);
-    if (!visit) return;
-
-    const validatedExpenses = (visit.expenses || []).map((exp) => {
-      if (exp.statut !== 'validé') {
-        const expId = `EXP-${Date.now().toString().slice(-6)}-${exp.id}`;
-        // Create expense in Déplacements category (CAT-008)
-        const autoExp: Expense = {
-          id: expId,
-          date: visit.date,
-          categorie_id: 'CAT-008',
-          libelle: `Frais déplacement (${exp.type}) - ${visit.motif}`,
-          fournisseur: 'Indemnités collaborateur',
-          montant_ht: exp.montant,
-          tva: 0,
-          montant_ttc: exp.montant,
-          mode_paiement: 'espèces',
-          recurrente: false,
-          source: 'déplacement',
-          visit_expense_id: exp.id,
-          statut: 'validée',
-          valide_par: currentUser.name,
-        };
-        setExpenses((prev) => [autoExp, ...prev]);
-        return { ...exp, statut: 'validé' as const, expense_id: expId };
+  const validateDailyReport = async (reportId: string, comment?: string) => {
+    const res = await apiRequest<{ data?: DailyReport }>(
+      `/api/daily-reports/${encodeURIComponent(reportId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          statut: 'validé',
+          commentaire_manager: comment,
+        }),
       }
-      return exp;
-    });
-
-    setSiteVisits((prev) =>
-      prev.map((v) => (v.id === visitId ? { ...v, expenses: validatedExpenses } : v))
     );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de validation du rapport journalier.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updated = res.data.data;
+    setDailyReports((prev) => prev.map((r) => (r.id === reportId ? updated : r)));
+    return { success: true };
+  };
 
-    logAction('valider', 'SiteVisits', visitId, null, { expensesCount: validatedExpenses.length });
+  const markGroupAttendance = async (entries: GroupAttendanceEntry[]) => {
+    const res = await apiRequest<{
+      data?: AttendanceRecord[];
+      summary?: { created: number; updated: number };
+    }>('/api/attendance/batch', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Échec de l’enregistrement du pointage.';
+      setSyncError(msg);
+      return { success: false, created: 0, updated: 0, error: msg };
+    }
+    const touched = Array.isArray(res.data.data) ? res.data.data : [];
+    const touchedMap = new Map(touched.map((r) => [`${r.employee_id}::${r.date}`, r]));
+    setAttendanceRecords((prev) => {
+      const next = prev.map((r) => touchedMap.get(`${r.employee_id}::${r.date}`) || r);
+      const existingKeys = new Set(prev.map((r) => `${r.employee_id}::${r.date}`));
+      const brandNew = touched.filter((r) => !existingKeys.has(`${r.employee_id}::${r.date}`));
+      return [...brandNew, ...next];
+    });
+    const summary = res.data.summary || { created: 0, updated: 0 };
+    return { success: true, ...summary };
+  };
+
+  const saveSiteVisit = async (visitData: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string }) => {
+    const payload = {
+      ...visitData,
+      motif: sanitizeForSheet(visitData.motif || ''),
+      travail_effectue: sanitizeForSheet(visitData.travail_effectue || ''),
+      problemes: sanitizeForSheet(visitData.problemes),
+      materiel_utilise: sanitizeForSheet(visitData.materiel_utilise),
+    };
+    const res = visitData.id
+      ? await apiRequest<{ data?: SiteVisit }>(`/api/site-visits/${encodeURIComponent(visitData.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        })
+      : await apiRequest<{ data?: SiteVisit }>('/api/site-visits', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de l’enregistrement de la visite terrain.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const savedVisit = res.data.data;
+    setSiteVisits((prev) =>
+      visitData.id
+        ? prev.map((v) => (v.id === visitData.id ? savedVisit : v))
+        : [savedVisit, ...prev]
+    );
+    return { success: true, visit: savedVisit };
+  };
+
+  const validateSiteVisit = async (visitId: string) => {
+    const res = await apiRequest<{ data?: SiteVisit; expenses?: Expense[] }>(
+      `/api/site-visits/${encodeURIComponent(visitId)}/validate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Échec de validation des frais de visite.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updated = res.data.data;
+    setSiteVisits((prev) => prev.map((v) => (v.id === visitId ? updated : v)));
+    if (Array.isArray(res.data.expenses) && res.data.expenses.length > 0) {
+      const newExps = res.data.expenses;
+      const newIds = new Set(newExps.map((e) => e.id));
+      setExpenses((prev) => [...newExps, ...prev.filter((e) => !newIds.has(e.id))]);
+    }
+    return { success: true };
   };
 
   const syncWithGoogleSheets = async () => {
@@ -1920,6 +2232,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         employees,
         employeeHistory,
         payrolls,
+        payrollTotals,
+        reloadEmployees,
+        reloadPayrolls,
         addEmployee,
         updateEmployee,
         deactivateEmployee,
@@ -1930,6 +2245,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         validatePayroll,
         markPayrollPaid,
         clients,
+        clientsLoading,
+        clientsError,
+        reloadClients,
         projects,
         contracts,
         addClient,
@@ -1938,8 +2256,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         importClients,
         addProject,
         updateProject,
+        deleteProject,
         addContract,
         updateContract,
+        deleteContract,
         runRecurringMaintenanceBilling,
         invoices,
         quotes,
@@ -1958,6 +2278,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dailyReports,
         attendanceRecords,
         siteVisits,
+        reloadDailyReports,
+        reloadAttendance,
+        reloadSiteVisits,
         saveDailyReport,
         validateDailyReport,
         markGroupAttendance,
@@ -1970,6 +2293,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         syncWithGoogleSheets,
         offlineQueueCount,
         setOfflineQueueCount,
+        queryList,
+        syncError,
+        clearSyncError,
         triggerOfflineSync,
       }}
     >

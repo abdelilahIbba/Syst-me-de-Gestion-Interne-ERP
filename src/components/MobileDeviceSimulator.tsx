@@ -202,7 +202,7 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     }
   };
 
-  const handleSaveMobileVisit = () => {
+  const handleSaveMobileVisit = async () => {
     const client = clients.find((c) => c.id === selectedClientId);
     const visitPayload: Partial<SiteVisit> & { employee_id: string; client_id: string; date: string } = {
       employee_id: currentUser.employee_id,
@@ -231,7 +231,11 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     };
 
     if (isOnline) {
-      saveSiteVisit(visitPayload);
+      const res = await saveSiteVisit(visitPayload);
+      if (!res.success) {
+        triggerToast(res.error || 'Échec de l’enregistrement de la visite.');
+        return;
+      }
       setVisitNotes('');
       setCapturedPhoto(null);
       setCapturedPhotoKb(null);
@@ -252,15 +256,19 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
     }
   };
 
-  const handleSyncOfflineQueue = () => {
+  const handleSyncOfflineQueue = async () => {
     let replayedVisits = 0;
     const remaining: QueuedMobileItem[] = [];
 
     for (const item of offlineQueue) {
       if (item.kind === 'visit' && item.payload) {
         try {
-          saveSiteVisit(item.payload);
-          replayedVisits += 1;
+          const res = await saveSiteVisit(item.payload);
+          if (res.success) {
+            replayedVisits += 1;
+          } else {
+            remaining.push(item);
+          }
         } catch {
           remaining.push(item);
         }
@@ -415,7 +423,7 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
                   <div className="flex items-center justify-between text-amber-300 font-bold text-[11px]">
                     <span>{t('mobile.offlineQueueTitle', { count: offlineQueue.length })}</span>
                     <button
-                      onClick={handleSyncOfflineQueue}
+                      onClick={() => void handleSyncOfflineQueue()}
                       className="text-xs bg-amber-400 text-[#0B1733] px-2 py-0.5 rounded font-bold whitespace-nowrap shrink-0"
                     >
                       {t('mobile.syncBtn')}
@@ -529,7 +537,7 @@ export const MobileDeviceSimulator: React.FC<{ isOpen: boolean; onClose: () => v
               </div>
 
               <button
-                onClick={handleSaveMobileVisit}
+                onClick={() => void handleSaveMobileVisit()}
                 className="ios-btn-primary w-full py-2.5 text-center text-xs"
               >
                 {t('mobile.saveVisitBtn')}

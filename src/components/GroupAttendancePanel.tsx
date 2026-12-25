@@ -6,11 +6,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
-import { AttendanceStatus } from '../types';
+import { AttendanceRecord, AttendanceStatus } from '../types';
 import {
   ATTENDANCE_STATUSES,
   buildAttendanceCsv,
-  filterAttendanceRecords,
   getAttendanceSummary,
 } from '../utils/attendance';
 import {
@@ -27,6 +26,7 @@ import {
   CheckSquare,
   Square,
   RotateCcw,
+  AlertCircle,
 } from 'lucide-react';
 
 interface GroupAttendancePanelProps {
@@ -76,7 +76,7 @@ const STATUS_META: Record<
 };
 
 export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ selectedDate }) => {
-  const { employees, attendanceRecords, markGroupAttendance } = useApp();
+  const { employees, attendanceRecords, markGroupAttendance, queryList } = useApp();
   const { t } = useI18n();
 
   const [subTab, setSubTab] = useState<'marking' | 'history'>('marking');
@@ -85,11 +85,13 @@ export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ sele
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [drafts, setDrafts] = useState<Record<string, DraftRow>>({});
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [savingBatch, setSavingBatch] = useState(false);
 
-  // History filters
+  // History filters (served from GET /api/attendance)
   const [historyStatus, setHistoryStatus] = useState<AttendanceStatus | 'all'>('all');
   const [historyDept, setHistoryDept] = useState('all');
   const [historyEmployee, setHistoryEmployee] = useState('all');
+  const [historyRecords, setHistoryRecords] = useState<AttendanceRecord[]>([]);
 
   const activeEmployees = useMemo(
     () => employees.filter((e) => e.statut === 'actif'),
@@ -259,7 +261,8 @@ export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ sele
     setSelectedIds(new Set());
   };
 
-  const handleSaveBatch = () => {
+  const handleSaveBatch = async () => {
+    if (savingBatch) return;
     const entries = Object.entries(drafts)
       .filter(([, row]) => row.dirty && row.status !== '')
       .map(([employee_id, row]) => ({
@@ -276,32 +279,49 @@ export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ sele
       return;
     }
 
-    const res = markGroupAttendance(entries);
-    setFeedback({
-      type: 'success',
-      message: t('attendance.savedSuccess', {
-        created: res.created,
-        updated: res.updated,
-        date: selectedDate,
-      }),
-    });
-    setSelectedIds(new Set());
-    setTimeout(() => setFeedback(null), 4500);
+    setSavingBatch(true);
+    try {
+      const res = await markGroupAttendance(entries);
+      if (!res.success) {
+        setFeedback({ type: 'error', message: res.error || 'Échec de l’enregistrement du pointage.' });
+        setTimeout(() => setFeedback(null), 5000);
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        message: t('attendance.savedSuccess', {
+          created: res.created,
+          updated: res.updated,
+          date: selectedDate,
+        }),
+      });
+      setSelectedIds(new Set());
+      setTimeout(() => setFeedback(null), 4500);
+    } finally {
+      setSavingBatch(false);
+    }
   };
 
-  const historyRecords = useMemo(
-    () =>
-      filterAttendanceRecords(
-        attendanceRecords,
-        {
-          status: historyStatus,
-          department: historyDept,
-          employeeId: historyEmployee,
-        },
-        employees
-      ),
-    [attendanceRecords, historyStatus, historyDept, historyEmployee, employees]
-  );
+  useEffect(() => {
+    if (subTab !== 'history') return;
+    let cancelled = false;
+    void (async () => {
+      const res = await queryList<AttendanceRecord>('/api/attendance', {
+        status: historyStatus,
+        departement: historyDept,
+        employee_id: historyEmployee,
+      });
+      if (cancelled) return;
+      if (res.ok) {
+        setHistoryRecords(res.data);
+      } else if (res.error) {
+        setFeedback({ type: 'error', message: res.error });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab, historyStatus, historyDept, historyEmployee, attendanceRecords.length]);
 
   const handleExportCsv = () => {
     const labels: Partial<Record<AttendanceStatus, string>> = {};
@@ -436,7 +456,11 @@ export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ sele
               : 'bg-[#FCE8EC] border-[#F3BCC8] text-[#9F1239]'
           }`}
         >
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          {feedback.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 shrink-0" />
+          )}
           <span>{feedback.message}</span>
         </div>
       )}
@@ -767,8 +791,8 @@ export const GroupAttendancePanel: React.FC<GroupAttendancePanelProps> = ({ sele
                 )}
                 <button
                   type="button"
-                  disabled={dirtyCount === 0}
-                  onClick={handleSaveBatch}
+                  disabled={dirtyCount === 0 || savingBatch}
+                  onClick={() => void handleSaveBatch()}
                   className="ios-btn-primary px-4 py-2 min-h-[38px] text-xs flex items-center justify-center gap-1.5 flex-1 sm:flex-none disabled:opacity-50"
                 >
                   <Save className="w-3.5 h-3.5" />

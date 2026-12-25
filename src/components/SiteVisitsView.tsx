@@ -10,6 +10,7 @@ import { SiteVisit, VisitResult } from '../types';
 import { formatDH } from '../utils/calculations';
 import { toSafeImageSrc } from '../utils/safeUrl';
 import {
+  AlertCircle,
   CheckCircle2,
   Printer,
 } from 'lucide-react';
@@ -19,8 +20,24 @@ export const SiteVisitsView: React.FC = () => {
   const { t } = useI18n();
 
   const [selectedVisitForBon, setSelectedVisitForBon] = useState<SiteVisit | null>(null);
+  const [validatingId, setValidatingId] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const canValidate = hasUserPermission('manage_expenses') || hasUserPermission('manage_invoices');
+
+  const handleValidateVisit = async (visitId: string) => {
+    if (validatingId) return;
+    setValidatingId(visitId);
+    setErrorMsg(null);
+    try {
+      const res = await validateSiteVisit(visitId);
+      if (!res.success) {
+        setErrorMsg(res.error || 'Échec de validation des frais de visite.');
+      }
+    } finally {
+      setValidatingId(null);
+    }
+  };
 
   const translateResult = (res: VisitResult) => {
     if (res === 'résolu') return t('daily.result.résolu');
@@ -37,6 +54,13 @@ export const SiteVisitsView: React.FC = () => {
           {t('visits.subtitle')}
         </div>
       </div>
+
+      {errorMsg && (
+        <div role="alert" className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] rounded-[16px] text-xs text-[#9F1239] font-medium flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
 
       {/* Visits List */}
       <div className="space-y-4">
@@ -131,8 +155,9 @@ export const SiteVisitsView: React.FC = () => {
 
                   {!allExpensesValidated && canValidate && (
                     <button
-                      onClick={() => validateSiteVisit(visit.id)}
-                      className="ios-btn-primary px-3.5 py-1.5 text-xs min-h-[34px] whitespace-nowrap shrink-0"
+                      disabled={validatingId === visit.id}
+                      onClick={() => void handleValidateVisit(visit.id)}
+                      className="ios-btn-primary px-3.5 py-1.5 text-xs min-h-[34px] whitespace-nowrap shrink-0 disabled:opacity-60"
                     >
                       {t('visits.validateExpenses')}
                     </button>

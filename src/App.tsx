@@ -32,7 +32,7 @@ const LoginModal = lazy(() => import('./components/LoginModal').then((m) => ({ d
 import { I18nProvider, useI18n } from './context/I18nContext';
 import { TranslationKey } from './i18n/translations';
 import { canAccessNav, hasPermission } from './utils/rbac';
-import { ShieldAlert, AlertTriangle, Loader2 } from 'lucide-react';
+import { ShieldAlert, AlertTriangle, Loader2, X } from 'lucide-react';
 
 const viewTitleKeys: Record<NavItemKey, TranslationKey> = {
   dashboard: 'view.dashboard',
@@ -75,7 +75,7 @@ const ALL_NAV_TABS: NavItemKey[] = [
 ];
 
 function MainLayout() {
-  const { currentUser, roles } = useApp();
+  const { currentUser, roles, syncError, clearSyncError } = useApp();
   const { t, tRole, dir } = useI18n();
   const [currentTab, setCurrentTab] = useState<NavItemKey>('dashboard');
   const [isSheetsModalOpen, setIsSheetsModalOpen] = useState(false);
@@ -156,6 +156,26 @@ function MainLayout() {
         {/* Viewport Content */}
         <main className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-6 lg:p-8">
           <div className="max-w-7xl mx-auto space-y-5">
+            {syncError && (
+              <div
+                role="alert"
+                className="p-3.5 bg-[#FCE8EC]/95 backdrop-blur-xl border border-[#F3BCC8] text-[#9F1239] rounded-[18px] text-xs flex items-center justify-between gap-2.5 shadow-[inset_0_1px_0_rgba(255,245,247,0.85),0_6px_18px_-8px_rgba(159,18,57,0.18)]"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-[#BE123C] shrink-0" />
+                  <span className="font-medium break-words">{syncError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={clearSyncError}
+                  aria-label={t('common.close')}
+                  className="p-1 rounded-full hover:bg-[#F9D6DE] text-[#9F1239] shrink-0 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {accessDeniedNotice && (
               <div className="p-3.5 bg-[#FEF3D6]/90 backdrop-blur-xl border border-[#F2D388] text-[#8F5600] rounded-[18px] text-xs flex items-center gap-2.5 shadow-[inset_0_1px_0_rgba(254,249,231,0.85),0_6px_18px_-8px_rgba(143,86,0,0.18)]">
                 <AlertTriangle className="w-4 h-4 text-[#B45309] shrink-0" />

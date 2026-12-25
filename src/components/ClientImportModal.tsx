@@ -40,6 +40,8 @@ export const ClientImportModal: React.FC<ClientImportModalProps> = ({
 
   const [isDragging, setIsDragging] = useState(false);
   const [parsing, setParsing] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
   const [fileName, setFileName] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [preview, setPreview] = useState<ClientImportPreview | null>(null);
@@ -84,6 +86,7 @@ export const ClientImportModal: React.FC<ClientImportModalProps> = ({
   const resetState = () => {
     setFileName(null);
     setErrorCode(null);
+    setServerError(null);
     setPreview(null);
     setPreviewTab('valid');
     if (fileInputRef.current) fileInputRef.current.value = '';
@@ -130,12 +133,22 @@ export const ClientImportModal: React.FC<ClientImportModalProps> = ({
     }
   };
 
-  const handleConfirmImport = () => {
-    if (!preview || preview.valid.length === 0) return;
-    const res = importClients(preview.valid.map((r) => r.data));
-    onImported({ imported: res.imported, skipped: res.skipped + preview.duplicates.length });
-    resetState();
-    onClose();
+  const handleConfirmImport = async () => {
+    if (!preview || preview.valid.length === 0 || importing) return;
+    setServerError(null);
+    setImporting(true);
+    try {
+      const res = await importClients(preview.valid.map((r) => r.data));
+      if (!res.success) {
+        setServerError(res.error || t('clients.import.errParse'));
+        return;
+      }
+      onImported({ imported: res.imported, skipped: res.skipped + preview.duplicates.length });
+      resetState();
+      onClose();
+    } finally {
+      setImporting(false);
+    }
   };
 
   const activeRows = preview
@@ -245,10 +258,10 @@ export const ClientImportModal: React.FC<ClientImportModalProps> = ({
             </div>
           )}
 
-          {errorCode && (
+          {(errorCode || serverError) && (
             <div className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[14px] flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span className="font-medium">{translateError(errorCode)}</span>
+              <span className="font-medium">{serverError || (errorCode ? translateError(errorCode) : '')}</span>
             </div>
           )}
 
@@ -392,11 +405,11 @@ export const ClientImportModal: React.FC<ClientImportModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={!preview || preview.valid.length === 0}
-            onClick={handleConfirmImport}
+            disabled={!preview || preview.valid.length === 0 || importing}
+            onClick={() => void handleConfirmImport()}
             className="ios-btn-primary px-4 py-2 min-h-[38px] flex items-center gap-1.5 disabled:opacity-50"
           >
-            <Upload className="w-3.5 h-3.5" />
+            {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
             <span>
               {t('clients.import.confirmBtn', { count: preview?.valid.length || 0 })}
             </span>

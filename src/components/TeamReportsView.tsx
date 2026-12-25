@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { DailyReport, TaskStatus, WorkLocation } from '../types';
@@ -19,16 +19,37 @@ import {
 } from 'lucide-react';
 
 export const TeamReportsView: React.FC = () => {
-  const { dailyReports, employees, clients, projects, validateDailyReport } = useApp();
+  const { dailyReports, employees, clients, projects, validateDailyReport, queryList } = useApp();
   const { t } = useI18n();
 
   const [selectedDate, setSelectedDate] = useState('2026-10-31');
   const [viewMode, setViewMode] = useState<'reports' | 'attendance'>('attendance');
   const [managerComments, setManagerComments] = useState<Record<string, string>>({});
+  const [serverDayReports, setServerDayReports] = useState<DailyReport[] | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [validatingId, setValidatingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (viewMode !== 'reports') return;
+    let cancelled = false;
+    void (async () => {
+      const res = await queryList<DailyReport>('/api/daily-reports', { date: selectedDate });
+      if (cancelled) return;
+      if (res.ok) {
+        setServerDayReports(res.data);
+        setErrorMsg(null);
+      } else if (res.error) {
+        setErrorMsg(res.error);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDate, viewMode, dailyReports.length]);
 
   const activeEmployees = employees.filter((e) => e.statut === 'actif');
 
-  const dayReports = dailyReports.filter((r) => r.date === selectedDate);
+  const dayReports = serverDayReports ?? dailyReports.filter((r) => r.date === selectedDate);
   const submittedEmpIds = new Set(dayReports.map((r) => r.employee_id));
 
   const submittedReports = dayReports;
@@ -52,8 +73,23 @@ export const TeamReportsView: React.FC = () => {
     return t('daily.taskStatus.bloquée');
   };
 
-  const handleValidate = (repId: string) => {
-    validateDailyReport(repId, managerComments[repId]);
+  const handleValidate = async (repId: string) => {
+    if (validatingId) return;
+    setValidatingId(repId);
+    setErrorMsg(null);
+    try {
+      const res = await validateDailyReport(repId, managerComments[repId]);
+      if (!res.success) {
+        setErrorMsg(res.error || 'Échec de validation du rapport journalier.');
+        return;
+      }
+      const refreshed = await queryList<DailyReport>('/api/daily-reports', { date: selectedDate });
+      if (refreshed.ok) {
+        setServerDayReports(refreshed.data);
+      }
+    } finally {
+      setValidatingId(null);
+    }
   };
 
   return (
@@ -106,6 +142,12 @@ export const TeamReportsView: React.FC = () => {
         <GroupAttendancePanel selectedDate={selectedDate} />
       ) : (
         <div className="space-y-6">
+          {errorMsg && (
+            <div role="alert" className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] rounded-[16px] text-xs text-[#9F1239] font-medium flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="ios-card p-4 sm:p-5 flex items-center justify-between">
@@ -258,8 +300,9 @@ export const TeamReportsView: React.FC = () => {
 
                 {rep.statut !== 'validé' ? (
                   <button
-                    onClick={() => handleValidate(rep.id)}
-                    className="ios-btn-primary w-full sm:w-auto px-4 py-2 sm:py-1.5 min-h-[34px] text-xs shrink-0 whitespace-nowrap"
+                    disabled={validatingId === rep.id}
+                    onClick={() => void handleValidate(rep.id)}
+                    className="ios-btn-primary w-full sm:w-auto px-4 py-2 sm:py-1.5 min-h-[34px] text-xs shrink-0 whitespace-nowrap disabled:opacity-60"
                   >
                     {t('team.validateBtn')}
                   </button>

@@ -20,18 +20,46 @@ import {
   TrendingUp,
   X,
   FileCode2,
+  Pencil,
+  Trash2,
+  AlertTriangle,
+  CheckCircle2,
 } from 'lucide-react';
 
 export const ProjectsView: React.FC = () => {
-  const { projects, clients, employees, dailyReports, siteVisits, payments, invoices, addProject } = useApp();
+  const {
+    projects,
+    clients,
+    employees,
+    dailyReports,
+    siteVisits,
+    payments,
+    invoices,
+    addProject,
+    updateProject,
+    deleteProject,
+    hasUserPermission,
+  } = useApp();
   const { t } = useI18n();
+  const canManageProjects = hasUserPermission('manage_projects');
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('all');
   const [filterStatut, setFilterStatut] = useState('all');
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<Project | null>(null);
+  const [confirmDeleteProject, setConfirmDeleteProject] = useState<Project | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
-  const [formData, setFormData] = useState({
+  const showFeedback = (type: 'success' | 'error', message: string) => {
+    setFeedback({ type, message });
+    setTimeout(() => setFeedback(null), 5000);
+  };
+
+  const buildEmptyForm = () => ({
     client_id: clients[0]?.id || '',
     nom_systeme: '',
     type: 'application' as ProjectType,
@@ -41,10 +69,12 @@ export const ProjectsView: React.FC = () => {
     date_livraison: new Date(Date.now() + 60 * 86400000).toISOString().split('T')[0],
     prix_vente_ht: 60000,
     statut: 'en cours' as ProjectStatus,
-    chef_projet_id: 'EMP-005',
+    chef_projet_id: employees[0]?.id || 'EMP-005',
     url_production: '',
     lien_documentation: '',
   });
+
+  const [formData, setFormData] = useState(buildEmptyForm);
 
   const filteredProjects = projects.filter((p) => {
     const term = searchTerm.toLowerCase();
@@ -103,11 +133,79 @@ export const ProjectsView: React.FC = () => {
     };
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const openCreateModal = () => {
+    setEditingProject(null);
+    setFormData(buildEmptyForm());
+    setModalError(null);
+    setIsNewModalOpen(true);
+  };
+
+  const openEditModal = (project: Project) => {
+    setEditingProject(project);
+    setFormData({
+      client_id: project.client_id,
+      nom_systeme: project.nom_systeme,
+      type: project.type,
+      description: project.description,
+      technologies: project.technologies,
+      date_signature: project.date_signature,
+      date_livraison: project.date_livraison,
+      prix_vente_ht: project.prix_vente_ht,
+      statut: project.statut,
+      chef_projet_id: project.chef_projet_id,
+      url_production: project.url_production || '',
+      lien_documentation: project.lien_documentation || '',
+    });
+    setModalError(null);
+    setIsNewModalOpen(true);
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.nom_systeme || !formData.client_id) return;
-    addProject(formData);
-    setIsNewModalOpen(false);
+    if (!formData.nom_systeme || !formData.client_id || saving) return;
+    setModalError(null);
+    setSaving(true);
+    try {
+      if (editingProject) {
+        const res = await updateProject(editingProject.id, formData);
+        if (!res.success) {
+          setModalError(res.error || 'Impossible de modifier ce projet.');
+          return;
+        }
+        setIsNewModalOpen(false);
+        setEditingProject(null);
+        showFeedback('success', `Projet "${formData.nom_systeme}" mis à jour.`);
+        return;
+      }
+
+      const res = await addProject(formData);
+      if (!res.success) {
+        setModalError(res.error || 'Impossible de créer ce projet.');
+        return;
+      }
+      setIsNewModalOpen(false);
+      showFeedback('success', `Projet "${formData.nom_systeme}" créé.`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDeleteProject = async () => {
+    if (!confirmDeleteProject || deleting) return;
+    const target = confirmDeleteProject;
+    setDeleting(true);
+    try {
+      const res = await deleteProject(target.id);
+      if (!res.success) {
+        showFeedback('error', res.error || 'Impossible de supprimer ce projet.');
+        setConfirmDeleteProject(null);
+        return;
+      }
+      showFeedback('success', `Projet "${target.nom_systeme}" supprimé.`);
+      setConfirmDeleteProject(null);
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -121,14 +219,45 @@ export const ProjectsView: React.FC = () => {
           </div>
         </div>
 
-        <button
-          onClick={() => setIsNewModalOpen(true)}
-          className="ios-btn-primary flex items-center justify-center gap-1.5 px-4 py-2 text-xs min-h-[38px]"
-        >
-          <Plus className="w-4 h-4" />
-          <span>{t('projects.newBtn')}</span>
-        </button>
+        {canManageProjects && (
+          <button
+            type="button"
+            onClick={openCreateModal}
+            className="ios-btn-primary flex items-center justify-center gap-1.5 px-4 py-2 text-xs min-h-[38px]"
+          >
+            <Plus className="w-4 h-4" />
+            <span>{t('projects.newBtn')}</span>
+          </button>
+        )}
       </div>
+
+      {feedback && (
+        <div
+          role={feedback.type === 'error' ? 'alert' : 'status'}
+          className={`p-3.5 rounded-[16px] border text-xs flex items-center justify-between gap-2 font-medium ${
+            feedback.type === 'success'
+              ? 'bg-[#DCF4E8] border-[#A7DFC3] text-[#0E6245]'
+              : 'bg-[#FCE8EC] border-[#F3BCC8] text-[#9F1239]'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            {feedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            <span className="break-words">{feedback.message}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setFeedback(null)}
+            aria-label={t('common.close')}
+            className="p-1 rounded-full hover:bg-black/5 shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <div className="ios-card flex flex-wrap items-center gap-2.5 p-3.5">
@@ -248,17 +377,41 @@ export const ProjectsView: React.FC = () => {
               {/* Bottom links and details */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#546A8E] pt-2 border-t border-[#DCE6F3]">
                 <span>{t('projects.projectManager')} <strong className="text-[#1C2E4F]">{chef?.prenom} {chef?.nom}</strong></span>
-                {toSafeExternalHref(p.url_production) && (
-                  <a
-                    href={toSafeExternalHref(p.url_production)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center gap-1 text-[#0284C7] hover:underline font-medium"
-                  >
-                    <span>{t('projects.prodLink')}</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
+                <div className="flex items-center gap-2">
+                  {toSafeExternalHref(p.url_production) && (
+                    <a
+                      href={toSafeExternalHref(p.url_production)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center gap-1 text-[#0284C7] hover:underline font-medium"
+                    >
+                      <span>{t('projects.prodLink')}</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {canManageProjects && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => openEditModal(p)}
+                        title={t('common.edit')}
+                        aria-label={`${t('common.edit')} ${p.nom_systeme}`}
+                        className="ios-btn-secondary p-1.5 text-[#273B63] hover:text-[#0284C7]"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteProject(p)}
+                        title={t('common.delete')}
+                        aria-label={`${t('common.delete')} ${p.nom_systeme}`}
+                        className="ios-btn-secondary p-1.5 text-[#546A8E] hover:text-[#9F1239] hover:border-[#F3BCC8]"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
             </div>
           );
@@ -271,16 +424,31 @@ export const ProjectsView: React.FC = () => {
           <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-lg w-full p-5 sm:p-6 space-y-4 max-h-[92vh] overflow-y-auto">
             <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
             <div className="flex items-center justify-between border-b border-[#DCE6F3] pb-3">
-              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">{t('projects.modalTitle')}</h3>
+              <h3 className="text-base font-bold text-[#0D1B38] tracking-[-0.015em]">
+                {editingProject ? `Modifier — ${editingProject.nom_systeme}` : t('projects.modalTitle')}
+              </h3>
               <button
-                onClick={() => setIsNewModalOpen(false)}
+                type="button"
+                onClick={() => {
+                  setIsNewModalOpen(false);
+                  setEditingProject(null);
+                  setModalError(null);
+                }}
+                aria-label={t('common.close')}
                 className="w-8 h-8 rounded-full bg-[#E5EDF8] hover:bg-[#DAE5F4] flex items-center justify-center text-[#546A8E] hover:text-[#0D1B38] transition-all active:scale-[0.93]"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="space-y-3.5 text-xs">
+            {modalError && (
+              <div role="alert" className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] text-xs rounded-[14px] flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{modalError}</span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleCreate(e)} className="space-y-3.5 text-xs">
               <div>
                 <label className="block text-[#273B63] mb-1 font-semibold">{t('projects.field.client')}</label>
                 <select
@@ -359,19 +527,57 @@ export const ProjectsView: React.FC = () => {
               <div className="pt-3 border-t border-[#DCE6F3] flex justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsNewModalOpen(false)}
+                  onClick={() => {
+                    setIsNewModalOpen(false);
+                    setEditingProject(null);
+                    setModalError(null);
+                  }}
                   className="ios-btn-secondary px-4 py-2 min-h-[38px]"
                 >
                   {t('common.cancel')}
                 </button>
                 <button
                   type="submit"
-                  className="ios-btn-primary px-4 py-2 min-h-[38px]"
+                  disabled={saving}
+                  className="ios-btn-primary px-4 py-2 min-h-[38px] disabled:opacity-60"
                 >
-                  {t('projects.saveBtn')}
+                  {saving ? '...' : editingProject ? t('common.update') : t('projects.saveBtn')}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Confirm Delete Project */}
+      {confirmDeleteProject && (
+        <div className="ios-sheet-backdrop fixed inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4 z-50">
+          <div className="ios-sheet rounded-t-[28px] sm:rounded-[26px] max-w-sm w-full p-5 sm:p-6 space-y-4">
+            <div className="sm:hidden w-10 h-1 rounded-full bg-[#B8CAE2] mx-auto -mt-1" />
+            <div className="flex items-center gap-2.5 text-[#9F1239]">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h4 className="text-sm font-bold">Supprimer le projet</h4>
+            </div>
+            <p className="text-xs text-[#3C5073] leading-relaxed">
+              Voulez-vous vraiment supprimer « {confirmDeleteProject.nom_systeme} » ? Les projets liés à des contrats, factures, devis, visites ou rapports ne peuvent pas être supprimés.
+            </p>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#DCE6F3] text-xs">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteProject(null)}
+                className="ios-btn-secondary px-3.5 py-2"
+              >
+                {t('common.cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDeleteProject()}
+                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96] disabled:opacity-60"
+              >
+                {deleting ? '...' : t('common.delete')}
+              </button>
+            </div>
           </div>
         </div>
       )}

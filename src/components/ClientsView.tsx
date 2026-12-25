@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, Suspense, lazy } from 'react';
+import React, { useEffect, useState, Suspense, lazy } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { Client, ClientType, ClientStatus } from '../types';
@@ -23,11 +23,17 @@ import {
   Pencil,
   Trash2,
   CheckCircle2,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 
 export const ClientsView: React.FC = () => {
   const {
     clients,
+    clientsLoading,
+    clientsError,
+    reloadClients,
+    queryList,
     projects,
     contracts,
     invoices,
@@ -41,8 +47,26 @@ export const ClientsView: React.FC = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatut, setFilterStatut] = useState<string>('all');
+  const [serverFilteredClients, setServerFilteredClients] = useState<Client[] | null>(null);
   const [selectedClient, setSelectedClient] = useState<Client | null>(clients[0] || null);
   const [activeTab, setActiveTab] = useState<'infos' | 'projets' | 'contrats' | 'factures' | 'paiements' | 'interventions'>('infos');
+
+  useEffect(() => {
+    if (clients.length === 0) {
+      if (selectedClient !== null) setSelectedClient(null);
+      return;
+    }
+    if (!selectedClient) {
+      setSelectedClient(clients[0]);
+      return;
+    }
+    const fresh = clients.find((c) => c.id === selectedClient.id);
+    if (!fresh) {
+      setSelectedClient(clients[0]);
+    } else if (fresh !== selectedClient) {
+      setSelectedClient(fresh);
+    }
+  }, [clients, selectedClient]);
 
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [editingClient, setEditingClient] = useState<Client | null>(null);
@@ -50,6 +74,8 @@ export const ClientsView: React.FC = () => {
   const [confirmDeleteClient, setConfirmDeleteClient] = useState<Client | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [newError, setNewError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const showFeedback = (type: 'success' | 'error', message: string) => {
     setFeedback({ type, message });
@@ -79,16 +105,32 @@ export const ClientsView: React.FC = () => {
     return t('clients.status.inactif');
   };
 
-  const filteredClients = clients.filter((c) => {
-    const term = searchTerm.toLowerCase();
-    const matchesSearch =
-      c.raison_sociale.toLowerCase().includes(term) ||
-      c.code_client.toLowerCase().includes(term) ||
-      c.ice.includes(term) ||
-      c.telephone.includes(term);
-    const matchesStatut = filterStatut === 'all' || c.statut === filterStatut;
-    return matchesSearch && matchesStatut;
-  });
+  useEffect(() => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed && filterStatut === 'all') {
+      setServerFilteredClients(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const res = await queryList<Client>('/api/clients', {
+          search: trimmed,
+          statut: filterStatut,
+        });
+        if (cancelled) return;
+        if (res.ok) {
+          setServerFilteredClients(res.data);
+        }
+      })();
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchTerm, filterStatut, clients]);
+
+  const filteredClients = serverFilteredClients ?? clients;
 
   // Calculate Client 360 header metrics (CL-2 & R10)
   const clientInvoices = selectedClient
@@ -162,53 +204,64 @@ export const ClientsView: React.FC = () => {
     setIsNewModalOpen(true);
   };
 
-  const handleCreateClient = (e: React.FormEvent) => {
+  const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     setNewError(null);
+    setSaving(true);
+    try {
+      if (editingClient) {
+        const result = await updateClient(editingClient.id, formData);
+        if (!result.success) {
+          setNewError(result.error || 'Error');
+          return;
+        }
+        setSelectedClient(result.client || { ...editingClient, ...formData });
+        setIsNewModalOpen(false);
+        setEditingClient(null);
+        showFeedback('success', t('clients.msg.updated', { name: formData.raison_sociale }));
+        return;
+      }
 
-    if (editingClient) {
-      const result = updateClient(editingClient.id, formData);
+      const result = await addClient({
+        ...formData,
+        date_creation: new Date().toISOString().split('T')[0],
+      });
       if (!result.success) {
         setNewError(result.error || 'Error');
         return;
       }
-      setSelectedClient({ ...editingClient, ...formData });
+
+      if (result.client) {
+        setSelectedClient(result.client);
+      }
       setIsNewModalOpen(false);
-      setEditingClient(null);
-      showFeedback('success', t('clients.msg.updated', { name: formData.raison_sociale }));
-      return;
+      showFeedback('success', t('clients.msg.created', { name: formData.raison_sociale }));
+    } finally {
+      setSaving(false);
     }
-
-    const result = addClient({
-      ...formData,
-      date_creation: new Date().toISOString().split('T')[0],
-    });
-    if (!result.success) {
-      setNewError(result.error || 'Error');
-      return;
-    }
-
-    if (result.client) {
-      setSelectedClient(result.client);
-    }
-    setIsNewModalOpen(false);
-    showFeedback('success', t('clients.msg.created', { name: formData.raison_sociale }));
   };
 
-  const handleConfirmDeleteClient = () => {
-    if (!confirmDeleteClient) return;
-    const res = deleteClient(confirmDeleteClient.id);
-    if (!res.success) {
-      showFeedback('error', res.error || t('clients.msg.deleteError'));
+  const handleConfirmDeleteClient = async () => {
+    if (!confirmDeleteClient || deleting) return;
+    const target = confirmDeleteClient;
+    setDeleting(true);
+    try {
+      const res = await deleteClient(target.id);
+      if (!res.success) {
+        showFeedback('error', res.error || t('clients.msg.deleteError'));
+        setConfirmDeleteClient(null);
+        return;
+      }
+      if (selectedClient?.id === target.id) {
+        const remaining = clients.filter((c) => c.id !== target.id);
+        setSelectedClient(remaining[0] || null);
+      }
+      showFeedback('success', t('clients.msg.deleted', { name: target.raison_sociale }));
       setConfirmDeleteClient(null);
-      return;
+    } finally {
+      setDeleting(false);
     }
-    if (selectedClient?.id === confirmDeleteClient.id) {
-      const remaining = clients.filter((c) => c.id !== confirmDeleteClient.id);
-      setSelectedClient(remaining[0] || null);
-    }
-    showFeedback('success', t('clients.msg.deleted', { name: confirmDeleteClient.raison_sociale }));
-    setConfirmDeleteClient(null);
   };
 
   return (
@@ -243,8 +296,29 @@ export const ClientsView: React.FC = () => {
         </div>
       </div>
 
+      {clientsError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-[16px] border border-[#F3BCC8] bg-[#FCE8EC] text-[#9F1239] text-xs flex flex-wrap items-center justify-between gap-2 font-medium"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>{clientsError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void reloadClients()}
+            className="ios-btn-secondary px-3 py-1.5 text-[11px] font-semibold flex items-center gap-1.5 text-[#9F1239]"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Réessayer</span>
+          </button>
+        </div>
+      )}
+
       {feedback && (
         <div
+          role={feedback.type === 'error' ? 'alert' : 'status'}
           className={`p-3.5 rounded-[16px] border text-xs flex items-center gap-2 font-medium ${
             feedback.type === 'success'
               ? 'bg-[#DCF4E8] border-[#A7DFC3] text-[#0E6245]'
@@ -296,40 +370,51 @@ export const ClientsView: React.FC = () => {
 
           {/* Client List */}
           <div className="divide-y divide-[#DCE6F3] overflow-y-auto flex-1">
-            {filteredClients.map((client) => {
-              const isSelected = selectedClient?.id === client.id;
-              return (
-                <div
-                  key={client.id}
-                  onClick={() => setSelectedClient(client)}
-                  className={`p-3.5 cursor-pointer transition-colors ${
-                    isSelected ? 'bg-[#DCE9F9]' : 'hover:bg-[#E7EFFA]'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="font-semibold text-xs text-[#0D1B38] truncate">
-                      {client.raison_sociale}
+            {clientsLoading && clients.length === 0 ? (
+              <div className="py-12 flex flex-col items-center justify-center gap-2 text-[#546A8E] text-xs">
+                <Loader2 className="w-5 h-5 text-[#0284C7] animate-spin" />
+                <span>Chargement des clients…</span>
+              </div>
+            ) : filteredClients.length === 0 ? (
+              <div className="py-12 px-4 text-center text-[#627799] text-xs">
+                Aucun client trouvé.
+              </div>
+            ) : (
+              filteredClients.map((client) => {
+                const isSelected = selectedClient?.id === client.id;
+                return (
+                  <div
+                    key={client.id}
+                    onClick={() => setSelectedClient(client)}
+                    className={`p-3.5 cursor-pointer transition-colors ${
+                      isSelected ? 'bg-[#DCE9F9]' : 'hover:bg-[#E7EFFA]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="font-semibold text-xs text-[#0D1B38] truncate">
+                        {client.raison_sociale}
+                      </div>
+                      <span
+                        className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md ${
+                          client.statut === 'actif'
+                            ? 'text-emerald-700 bg-emerald-100/80'
+                            : client.statut === 'prospect'
+                            ? 'text-[#0369A1] bg-[#DFF0FC]'
+                            : 'text-[#546A8E] bg-[#E2EAF5]'
+                        }`}
+                      >
+                        {translateClientStatus(client.statut)}
+                      </span>
                     </div>
-                    <span
-                      className={`text-[10px] font-medium px-1.5 py-0.5 rounded-md ${
-                        client.statut === 'actif'
-                          ? 'text-emerald-700 bg-emerald-100/80'
-                          : client.statut === 'prospect'
-                          ? 'text-[#0369A1] bg-[#DFF0FC]'
-                          : 'text-[#546A8E] bg-[#E2EAF5]'
-                      }`}
-                    >
-                      {translateClientStatus(client.statut)}
-                    </span>
-                  </div>
 
-                  <div className="text-[11px] text-[#546A8E] mt-1 flex items-center justify-between">
-                    <span>{client.ville}</span>
-                    <span className="font-mono text-[#627799]">ICE: {client.ice || 'N/A'}</span>
+                    <div className="text-[11px] text-[#546A8E] mt-1 flex items-center justify-between">
+                      <span>{client.ville}</span>
+                      <span className="font-mono text-[#627799]">ICE: {client.ice || 'N/A'}</span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </div>
 
@@ -739,9 +824,10 @@ export const ClientsView: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="ios-btn-primary px-4 py-2 min-h-[38px]"
+                  disabled={saving}
+                  className="ios-btn-primary px-4 py-2 min-h-[38px] disabled:opacity-60"
                 >
-                  {editingClient ? t('common.update') : t('clients.saveBtn')}
+                  {saving ? '...' : editingClient ? t('common.update') : t('clients.saveBtn')}
                 </button>
               </div>
             </form>
@@ -771,10 +857,11 @@ export const ClientsView: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={handleConfirmDeleteClient}
-                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96]"
+                disabled={deleting}
+                onClick={() => void handleConfirmDeleteClient()}
+                className="px-4 py-2 bg-[#BE123C] hover:bg-[#9F1239] text-[#F4F8FD] font-semibold rounded-[13px] shadow-xs transition-all active:scale-[0.96] disabled:opacity-60"
               >
-                {t('common.delete')}
+                {deleting ? '...' : t('common.delete')}
               </button>
             </div>
           </div>
