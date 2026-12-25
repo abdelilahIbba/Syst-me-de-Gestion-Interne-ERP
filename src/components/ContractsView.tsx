@@ -117,6 +117,7 @@ export const ContractsView: React.FC = () => {
       const res = await runRecurringMaintenanceBilling();
       if (res.error) {
         showBanner('error', res.error);
+        return;
       }
       setBillingResult(res.count);
       setTimeout(() => setBillingResult(null), 5000);

@@ -26,6 +26,7 @@ import {
   ExpenseCategory,
   Invoice,
   Payment,
+  PaymentReminder,
   Payroll,
   PermissionKey,
   Project,
@@ -139,6 +140,8 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       visitRows,
       auditRows,
       accessReqRows,
+      reminderRows,
+      idemRows,
     ] = await Promise.all([
       db.select().from(schema.roles),
       db.select().from(schema.users),
@@ -161,6 +164,8 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       db.select().from(schema.siteVisits),
       db.select().from(schema.auditLogs),
       db.select().from(schema.accessRequests),
+      db.select().from(schema.paymentReminders),
+      db.select().from(schema.idempotencyKeys),
     ]);
 
     const seed = createSeedDatabase(adminPasswordHash);
@@ -236,6 +241,20 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       accessRequests: accessReqRows
         .map((r) => r.payload as unknown as AccessRequest)
         .sort((a, b) => (b.last_attempt_at || '').localeCompare(a.last_attempt_at || '')),
+      paymentReminders: reminderRows
+        .map((r) => r.payload as unknown as PaymentReminder)
+        .sort((a, b) => (b.date_envoi || '').localeCompare(a.date_envoi || '')),
+      idempotencyKeys: idemRows.reduce<Record<string, { scope: string; response: Record<string, unknown>; createdAt: string }>>(
+        (acc, r) => {
+          acc[r.key] = {
+            scope: r.scope,
+            response: (r.responseJson || {}) as Record<string, unknown>,
+            createdAt: r.createdAt ? r.createdAt.toISOString() : new Date().toISOString(),
+          };
+          return acc;
+        },
+        {}
+      ),
     };
   } catch (error) {
     throw sanitizeDbError('loadDatabaseFromPostgres', error);
@@ -502,6 +521,30 @@ export async function saveDatabaseToPostgres(state: PersistedDatabase): Promise<
         payload: r as unknown as Record<string, unknown>,
         updatedAt: new Date(),
       }));
+
+      await syncTable(schema.paymentReminders, state.paymentReminders || [], (r) => ({
+        id: r.id,
+        invoiceId: r.invoice_id,
+        clientId: r.client_id,
+        dateEnvoi: r.date_envoi,
+        type: r.type,
+        statut: r.statut || 'envoyé',
+        payload: r as unknown as Record<string, unknown>,
+        updatedAt: new Date(),
+      }));
+
+      const idemEntries = Object.entries(state.idempotencyKeys || {});
+      for (const [key, entry] of idemEntries) {
+        await tx
+          .insert(schema.idempotencyKeys)
+          .values({
+            key,
+            scope: entry.scope,
+            responseJson: entry.response || {},
+            createdAt: entry.createdAt ? new Date(entry.createdAt) : new Date(),
+          })
+          .onConflictDoNothing({ target: schema.idempotencyKeys.key });
+      }
     });
   } catch (error) {
     throw sanitizeDbError('saveDatabaseToPostgres', error);

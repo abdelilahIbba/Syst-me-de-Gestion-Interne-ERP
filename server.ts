@@ -39,9 +39,13 @@ import {
   DailyReport,
   Employee,
   Expense,
+  Invoice,
+  Payment,
+  PaymentReminder,
   Payroll,
   PermissionKey,
   Project,
+  Quote,
   Role,
   SiteVisit,
   User,
@@ -96,6 +100,34 @@ import {
   validateSiteVisitWithExpensesAndAuditInDb,
   deleteSiteVisitWithAuditInDb,
 } from './server/repositories/hrTerrainRepo.ts';
+import {
+  getIdempotencyKeyInDb,
+  upsertInvoiceWithAuditInDb,
+  deleteInvoiceWithAuditInDb,
+  upsertQuoteWithAuditInDb,
+  convertQuoteToInvoiceTransactionInDb,
+  recordPaymentTransactionInDb,
+  runRecurringBillingTransactionInDb,
+  listPaymentRemindersFromDb,
+  createPaymentReminderWithAuditInDb,
+  upsertExpenseWithAuditInDb,
+  validateDailyReportWithExpensesAndAuditInDb,
+  validateSiteVisitWithIdempotentExpensesInDb,
+  saveSettingsWithAuditInDb,
+  listAuditLogsFilteredFromDb,
+} from './server/repositories/automationRepo.ts';
+import {
+  computeServerInvoiceFields,
+  computeServerQuoteFields,
+  planQuoteAcceptanceToInvoice,
+  planCreditNote,
+  planPaymentReconciliation,
+  planRecurringBillingBatch,
+  computeOverdueReminders,
+  buildExpensesFromSiteVisitValidation,
+  buildExpensesFromDailyReportValidation,
+  computeDashboardKpis,
+} from './server/services/automationService.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
@@ -2345,7 +2377,92 @@ export async function createExpressApp() {
     res.json({ success: true, message: 'Contrat supprimé.' });
   });
 
-  // Invoices
+  // Rule 4: Maintenance contract recurring billing job (idempotent per contract + period)
+  app.post('/api/contracts/run-billing', enforcePermission('manage_contracts', 'manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const today =
+      typeof body.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+        ? body.today.trim()
+        : new Date().toISOString().split('T')[0];
+
+    const usedKeys = new Set<string>(Object.keys(db.idempotencyKeys || {}));
+    const plan = planRecurringBillingBatch({
+      contracts: db.contracts,
+      existingInvoices: db.invoices,
+      clients: db.clients,
+      settings: db.settings,
+      today,
+      usedIdempotencyKeys: usedKeys,
+      idFactory: (idx) => `INV-REC-${today.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex')}-${idx}`,
+    });
+
+    if (plan.newInvoices.length === 0) {
+      return res.json({
+        success: true,
+        count: 0,
+        invoices: [],
+        updatedContracts: [],
+        skipped: plan.skippedContracts,
+      });
+    }
+
+    const prevInvoices = db.invoices;
+    const prevContracts = db.contracts;
+    const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+
+    db.invoices = [...plan.newInvoices, ...db.invoices];
+    const updatedMap = new Map(plan.updatedContracts.map((c) => [c.id, c]));
+    db.contracts = db.contracts.map((c) => updatedMap.get(c.id) || c);
+    const nextIdem = { ...prevIdem };
+    for (const k of plan.idempotencyKeys) {
+      nextIdem[k.key] = { scope: k.scope, response: k.response, createdAt: new Date().toISOString() };
+    }
+    db.idempotencyKeys = nextIdem;
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Invoices',
+      'RECURRING_BILLING',
+      null,
+      {
+        today,
+        invoicesCreated: plan.newInvoices.length,
+        contractIds: plan.updatedContracts.map((c) => c.id),
+      },
+      req.ip || 'server'
+    );
+
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () =>
+        runRecurringBillingTransactionInDb({
+          invoices: plan.newInvoices,
+          contracts: plan.updatedContracts,
+          auditEntries: [auditEntry],
+          idempotencyEntries: plan.idempotencyKeys,
+        }),
+      () => {
+        db.invoices = prevInvoices;
+        db.contracts = prevContracts;
+        db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
+      }
+    );
+    if (!saved) return;
+
+    res.json({
+      success: true,
+      count: plan.newInvoices.length,
+      invoices: plan.newInvoices,
+      updatedContracts: plan.updatedContracts,
+      skipped: plan.skippedContracts,
+    });
+  });
+
+  // Invoices (server-computed totals, validation lock, sequential numbering, credit notes, audit logs)
   app.get('/api/invoices', enforcePermission('manage_invoices', 'manage_reminders', 'cancel_extras', 'view_reports_exports'), (req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
@@ -2373,7 +2490,9 @@ export async function createExpressApp() {
         : { success: true, data: page.data }
     );
   });
+
   app.post('/api/invoices', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
@@ -2384,27 +2503,292 @@ export async function createExpressApp() {
     if (requestedId && db.invoices.some((i) => i.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Une facture avec cet identifiant existe déjà.' });
     }
-    const invoice = { ...(body as any), id: requestedId || generateNextId('INV', db.invoices.map((i) => i.id)) };
-    db.invoices.unshift(invoice);
-    const saved = await persistOrRespondError(res, () => {
-      db.invoices = db.invoices.filter((i) => i.id !== invoice.id);
-    });
+
+    const invId = requestedId || generateNextId('INV', db.invoices.map((i) => i.id));
+    const computed = computeServerInvoiceFields(body, db.settings, invId);
+    const today = new Date().toISOString().split('T')[0];
+
+    const invoice: Invoice = {
+      ...(body as any),
+      id: invId,
+      numero: typeof body.numero === 'string' && body.numero.trim() && body.statut === 'brouillon'
+        ? body.numero.trim()
+        : 'BROUILLON',
+      type: (body.type as Invoice['type']) || 'vente',
+      client_id: String(body.client_id).trim(),
+      date_emission: typeof body.date_emission === 'string' && body.date_emission.trim() ? body.date_emission.trim() : today,
+      date_echeance: typeof body.date_echeance === 'string' && body.date_echeance.trim() ? body.date_echeance.trim() : today,
+      statut: 'brouillon',
+      items: computed.items,
+      remise: computed.remise,
+      taux_tva: computed.taux_tva,
+      total_ht: computed.total_ht,
+      montant_tva: computed.montant_tva,
+      total_ttc: computed.total_ttc,
+      montant_paye: 0,
+      reste_a_payer: computed.total_ttc,
+      notes: body.notes !== undefined ? sanitizeForSheet(String(body.notes)) : db.settings.invoice_legal_notes,
+      created_at: today,
+    };
+
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    db.invoices = [invoice, ...db.invoices];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Invoices',
+      invoice.id,
+      null,
+      { numero: invoice.numero, client_id: invoice.client_id, total_ttc: invoice.total_ttc, statut: invoice.statut },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertInvoiceWithAuditInDb({ invoice, auditEntries: [auditEntry] }),
+      () => {
+        db.invoices = prevInvoices;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: invoice });
   });
+
   app.put('/api/invoices/:id', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.invoices.findIndex((i) => i.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    const prev = db.invoices[idx];
+    if (prev.statut !== 'brouillon' && prev.statut !== 'envoyée') {
+      return res.status(409).json({
+        success: false,
+        error: `Impossible de modifier la facture ${prev.numero} : elle est verrouillée (${prev.statut}). Veuillez émettre un avoir pour toute correction.`,
+      });
+    }
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateInvoiceFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
-    const prev = db.invoices[idx];
-    db.invoices[idx] = { ...prev, ...(body as any), id: prev.id };
-    const saved = await persistOrRespondError(res, () => {
-      db.invoices[idx] = prev;
-    });
+
+    const computed = computeServerInvoiceFields(body, db.settings, prev.id, prev);
+    const updated: Invoice = {
+      ...prev,
+      ...(body as any),
+      id: prev.id,
+      numero: prev.numero,
+      statut: prev.statut,
+      items: computed.items,
+      remise: computed.remise,
+      taux_tva: computed.taux_tva,
+      total_ht: computed.total_ht,
+      montant_tva: computed.montant_tva,
+      total_ttc: computed.total_ttc,
+      montant_paye: computed.montant_paye,
+      reste_a_payer: computed.reste_a_payer,
+      notes: body.notes !== undefined ? sanitizeForSheet(String(body.notes)) : prev.notes,
+    };
+
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    db.invoices[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Invoices',
+      prev.id,
+      { total_ttc: prev.total_ttc, statut: prev.statut },
+      { total_ttc: updated.total_ttc, statut: updated.statut },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertInvoiceWithAuditInDb({ invoice: updated, auditEntries: [auditEntry] }),
+      () => {
+        db.invoices = prevInvoices;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.invoices[idx] });
+    res.json({ success: true, data: updated });
+  });
+
+  app.post('/api/invoices/:id/validate', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.invoices.findIndex((i) => i.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    const prev = db.invoices[idx];
+    if (['validée', 'payée', 'payée partiellement'].includes(prev.statut)) {
+      return res.json({ success: true, replayed: true, data: prev, counters: db.counters });
+    }
+    if (prev.statut === 'annulée') {
+      return res.status(409).json({ success: false, error: 'Une facture annulée ne peut pas être validée.' });
+    }
+
+    const computed = computeServerInvoiceFields({}, db.settings, prev.id, prev);
+    const today = new Date().toISOString().split('T')[0];
+    const year = today.slice(0, 4);
+    const prevCounters = { ...db.counters };
+    const nextInvoiceNum = (db.counters.invoice || 0) + 1;
+    const nextCounters = { ...db.counters, invoice: nextInvoiceNum };
+    const officialNum = `FA-${year}-${String(nextInvoiceNum).padStart(4, '0')}`;
+
+    const updated: Invoice = {
+      ...prev,
+      numero: officialNum,
+      statut: 'validée',
+      items: computed.items,
+      remise: computed.remise,
+      taux_tva: computed.taux_tva,
+      total_ht: computed.total_ht,
+      montant_tva: computed.montant_tva,
+      total_ttc: computed.total_ttc,
+      montant_paye: computed.montant_paye,
+      reste_a_payer: computed.reste_a_payer,
+      validee_par: auth.user.name,
+      date_validation: today,
+    };
+
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    db.invoices[idx] = updated;
+    db.counters = nextCounters;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'valider',
+      'Invoices',
+      prev.id,
+      { statut: prev.statut, numero: prev.numero },
+      { statut: 'validée', numero: officialNum, total_ttc: updated.total_ttc },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertInvoiceWithAuditInDb({ invoice: updated, auditEntries: [auditEntry], counters: nextCounters }),
+      () => {
+        db.invoices = prevInvoices;
+        db.counters = prevCounters;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, data: updated, counters: nextCounters });
+  });
+
+  app.post('/api/invoices/:id/credit-note', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const origin = db.invoices.find((i) => i.id === req.params.id);
+    if (!origin) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const rawHeaderKey = req.get('Idempotency-Key') || req.get('idempotency-key') || '';
+    const idemKey = rawHeaderKey.trim() || (typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '') || undefined;
+
+    if (idemKey && !persistOverride && usePostgres) {
+      const existingIdem = await getIdempotencyKeyInDb(idemKey).catch(() => null);
+      if (existingIdem) {
+        const existingInv = db.invoices.find((i) => i.id === existingIdem.response.credit_note_id);
+        if (existingInv) {
+          return res.json({ success: true, replayed: true, data: existingInv, counters: db.counters });
+        }
+      }
+    }
+
+    const plan = planCreditNote({
+      origin,
+      existingInvoices: db.invoices,
+      counters: db.counters,
+      requestedAmount: Number(body.amount ?? body.montant),
+      motif: typeof body.motif === 'string' ? body.motif : '',
+      creditNoteId: `AVOIR-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex')}`,
+      settings: db.settings,
+      idempotencyKey: idemKey,
+    });
+    if (!plan.ok) return res.status(plan.status).json({ success: false, error: plan.error });
+    if (plan.replayed) {
+      return res.json({ success: true, replayed: true, data: plan.creditNote, counters: db.counters });
+    }
+
+    const prevInvoices = db.invoices;
+    const prevCounters = { ...db.counters };
+    const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+
+    db.invoices = [plan.creditNote, ...db.invoices];
+    db.counters = plan.counters;
+    const idemRecord = plan.idempotencyKey
+      ? {
+          key: plan.idempotencyKey,
+          scope: 'invoice_credit_note',
+          response: { credit_note_id: plan.creditNote.id, origin_invoice_id: origin.id },
+        }
+      : undefined;
+    if (idemRecord) {
+      db.idempotencyKeys = {
+        ...prevIdem,
+        [idemRecord.key]: { scope: idemRecord.scope, response: idemRecord.response, createdAt: new Date().toISOString() },
+      };
+    }
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Invoices',
+      plan.creditNote.id,
+      { facture_origine_id: origin.id },
+      { numero: plan.creditNote.numero, total_ttc: plan.creditNote.total_ttc },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () =>
+        upsertInvoiceWithAuditInDb({
+          invoice: plan.creditNote,
+          auditEntries: [auditEntry],
+          counters: plan.counters,
+          idempotency: idemRecord,
+        }),
+      () => {
+        db.invoices = prevInvoices;
+        db.counters = prevCounters;
+        db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
+      }
+    );
+    if (!saved) return;
+    res.status(201).json({ success: true, data: plan.creditNote, counters: plan.counters });
+  });
+
+  app.delete('/api/invoices/:id', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const target = db.invoices.find((i) => i.id === req.params.id);
+    if (!target) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    if (target.statut !== 'brouillon') {
+      return res.status(409).json({
+        success: false,
+        error: 'Seules les factures en brouillon peuvent être supprimées. Émettez un avoir pour toute facture validée.',
+      });
+    }
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    db.invoices = db.invoices.filter((i) => i.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Invoices',
+      target.id,
+      { numero: target.numero, total_ttc: target.total_ttc },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteInvoiceWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.invoices = prevInvoices;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Facture brouillon supprimée.' });
   });
 
   // Employees
@@ -2770,6 +3154,7 @@ export async function createExpressApp() {
       employees: db.employees,
       siteVisits: db.siteVisits,
       existingPayrolls: db.payrolls,
+      attendanceRecords: db.attendanceRecords,
       settings: db.settings,
     });
     const monthRows = result.payrolls.filter((p) => p.mois === mois);
@@ -3039,6 +3424,7 @@ export async function createExpressApp() {
     );
   });
   app.post('/api/quotes', enforcePermission('manage_quotes'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.client_id) {
       return res.status(400).json({ success: false, error: 'client_id est obligatoire.' });
@@ -3049,30 +3435,200 @@ export async function createExpressApp() {
     if (requestedId && db.quotes.some((q) => q.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un devis avec cet identifiant existe déjà.' });
     }
-    const quote = { ...(body as any), id: requestedId || generateNextId('QUO') };
-    db.quotes.unshift(quote);
-    const saved = await persistOrRespondError(res, () => {
-      db.quotes = db.quotes.filter((q) => q.id !== quote.id);
-    });
+
+    const quoteId = requestedId || generateNextId('QUO', db.quotes.map((q) => q.id));
+    const computed = computeServerQuoteFields(body, db.settings, quoteId);
+    const today = new Date().toISOString().split('T')[0];
+    const year = today.slice(0, 4);
+    const prevCounters = { ...db.counters };
+    const nextQuoteNum = (db.counters.quote || 0) + 1;
+    const nextCounters = { ...db.counters, quote: nextQuoteNum };
+    const numero =
+      typeof body.numero === 'string' && body.numero.trim()
+        ? body.numero.trim()
+        : `DE-${year}-${String(nextQuoteNum).padStart(4, '0')}`;
+
+    const quote: Quote = {
+      ...(body as any),
+      id: quoteId,
+      numero,
+      client_id: String(body.client_id).trim(),
+      date_emission: typeof body.date_emission === 'string' && body.date_emission.trim() ? body.date_emission.trim() : today,
+      date_validite: typeof body.date_validite === 'string' && body.date_validite.trim() ? body.date_validite.trim() : today,
+      statut: (body.statut as Quote['statut']) || 'envoyé',
+      items: computed.items,
+      taux_tva: computed.taux_tva,
+      total_ht: computed.total_ht,
+      montant_tva: computed.montant_tva,
+      total_ttc: computed.total_ttc,
+      notes: body.notes !== undefined ? sanitizeForSheet(String(body.notes)) : '',
+    };
+
+    const prevQuotes = db.quotes;
+    const prevAuditLogs = db.auditLogs;
+    db.quotes = [quote, ...db.quotes];
+    db.counters = nextCounters;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Quotes',
+      quote.id,
+      null,
+      { numero: quote.numero, client_id: quote.client_id, total_ttc: quote.total_ttc },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertQuoteWithAuditInDb({ quote, auditEntries: [auditEntry], counters: nextCounters }),
+      () => {
+        db.quotes = prevQuotes;
+        db.counters = prevCounters;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.status(201).json({ success: true, data: quote });
+    res.status(201).json({ success: true, data: quote, counters: nextCounters });
   });
+
   app.put('/api/quotes/:id', enforcePermission('manage_quotes'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.quotes.findIndex((q) => q.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
+    const prev = db.quotes[idx];
+    if (prev.statut === 'converti') {
+      return res.status(409).json({ success: false, error: 'Un devis déjà converti en facture ne peut plus être modifié.' });
+    }
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateQuoteFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
-    const prev = db.quotes[idx];
-    db.quotes[idx] = { ...prev, ...(body as any), id: prev.id };
-    const saved = await persistOrRespondError(res, () => {
-      db.quotes[idx] = prev;
-    });
+
+    const computed = computeServerQuoteFields(body, db.settings, prev.id, prev);
+    const updated: Quote = {
+      ...prev,
+      ...(body as any),
+      id: prev.id,
+      numero: prev.numero,
+      items: computed.items,
+      taux_tva: computed.taux_tva,
+      total_ht: computed.total_ht,
+      montant_tva: computed.montant_tva,
+      total_ttc: computed.total_ttc,
+    };
+
+    const prevQuotes = db.quotes;
+    const prevAuditLogs = db.auditLogs;
+    db.quotes[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Quotes',
+      prev.id,
+      { statut: prev.statut, total_ttc: prev.total_ttc },
+      { statut: updated.statut, total_ttc: updated.total_ttc },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertQuoteWithAuditInDb({ quote: updated, auditEntries: [auditEntry] }),
+      () => {
+        db.quotes = prevQuotes;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.quotes[idx] });
+    res.json({ success: true, data: updated });
   });
 
-  // Payments (Paiements)
+  // Rule 1: Quote accepted -> creates draft Invoice with identical lines and VAT (idempotent)
+  const handleQuoteAcceptConvert = async (req: Request, res: Response) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.quotes.findIndex((q) => q.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
+    const quote = db.quotes[idx];
+    const rawHeaderKey = req.get('Idempotency-Key') || req.get('idempotency-key') || '';
+    const idemKey = rawHeaderKey.trim() || `quote-accept:${quote.id}`;
+
+    if (!persistOverride && usePostgres) {
+      const existingIdem = await getIdempotencyKeyInDb(idemKey).catch(() => null);
+      if (existingIdem) {
+        const inv = db.invoices.find((i) => i.id === existingIdem.response.invoice_id);
+        if (inv) {
+          return res.json({ success: true, replayed: true, quote, invoice: inv });
+        }
+      }
+    }
+
+    const plan = planQuoteAcceptanceToInvoice({
+      quote,
+      existingInvoices: db.invoices,
+      settings: db.settings,
+      invoiceId: `INV-QUO-${quote.id}`,
+      idempotencyKey: idemKey,
+    });
+    if (!plan.ok) return res.status(plan.status).json({ success: false, error: plan.error });
+    if (plan.replayed) {
+      return res.json({ success: true, replayed: true, quote: plan.quote, invoice: plan.invoice });
+    }
+
+    const prevQuotes = db.quotes;
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+
+    db.quotes[idx] = plan.quote;
+    db.invoices = [plan.invoice, ...db.invoices];
+    const idemRecord = {
+      key: plan.idempotencyKey,
+      scope: 'quote_accept',
+      response: { quote_id: quote.id, invoice_id: plan.invoice.id },
+    };
+    db.idempotencyKeys = {
+      ...prevIdem,
+      [idemRecord.key]: { scope: idemRecord.scope, response: idemRecord.response, createdAt: new Date().toISOString() },
+    };
+
+    const invAudit = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Invoices',
+      plan.invoice.id,
+      null,
+      { from_quote: quote.numero, total_ttc: plan.invoice.total_ttc, statut: plan.invoice.statut },
+      req.ip || 'server'
+    );
+    const quoAudit = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'valider',
+      'Quotes',
+      quote.id,
+      { statut: quote.statut },
+      { statut: 'converti', converted_invoice_id: plan.invoice.id },
+      req.ip || 'server'
+    );
+
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () =>
+        convertQuoteToInvoiceTransactionInDb({
+          quote: plan.quote,
+          invoice: plan.invoice,
+          auditEntries: [invAudit, quoAudit],
+          idempotency: idemRecord,
+        }),
+      () => {
+        db.quotes = prevQuotes;
+        db.invoices = prevInvoices;
+        db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
+      }
+    );
+    if (!saved) return;
+    res.status(201).json({ success: true, replayed: false, quote: plan.quote, invoice: plan.invoice });
+  };
+  app.post('/api/quotes/:id/accept', enforcePermission('manage_quotes', 'manage_invoices'), handleQuoteAcceptConvert);
+  app.post('/api/quotes/:id/convert', enforcePermission('manage_quotes', 'manage_invoices'), handleQuoteAcceptConvert);
+
+  // Payments (Paiements) — Rule 3: transactional balance & status update + idempotency
   app.get('/api/payments', enforcePermission('manage_invoices', 'manage_reminders', 'view_reports_exports'), (req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
@@ -3098,50 +3654,262 @@ export async function createExpressApp() {
         : { success: true, data: page.data }
     );
   });
+
   app.post('/api/payments', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const invIdx = db.invoices.findIndex((i) => i.id === String(body.invoice_id));
+    if (invIdx === -1) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    const targetInvoice = db.invoices[invIdx];
+
+    if (!body.client_id) {
+      body.client_id = targetInvoice.client_id;
+    }
     if (!body.invoice_id || !body.client_id) {
       return res.status(400).json({ success: false, error: 'invoice_id et client_id sont obligatoires.' });
     }
-    const validCheck = validatePaymentFields(body);
-    if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
+
+    const rawHeaderKey = req.get('Idempotency-Key') || req.get('idempotency-key') || '';
+    const idemKey = rawHeaderKey.trim() || (typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '') || undefined;
+
+    if (idemKey && !persistOverride && usePostgres) {
+      const existingIdem = await getIdempotencyKeyInDb(idemKey).catch(() => null);
+      if (existingIdem) {
+        const existingPay = db.payments.find((p) => p.id === existingIdem.response.payment_id);
+        const existingInv = db.invoices.find((i) => i.id === existingIdem.response.invoice_id);
+        if (existingPay && existingInv) {
+          return res.json({ success: true, replayed: true, data: existingPay, invoice: existingInv });
+        }
+      }
+    }
+
     const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
     if (requestedId && db.payments.some((p) => p.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Un paiement avec cet identifiant existe déjà.' });
     }
-    const payment = { ...(body as any), id: requestedId || generateNextId('PAYM') };
-    db.payments.unshift(payment);
-    const saved = await persistOrRespondError(res, () => {
-      db.payments = db.payments.filter((p) => p.id !== payment.id);
+
+    const plan = planPaymentReconciliation({
+      invoice: targetInvoice,
+      existingPayments: db.payments,
+      paymentId: requestedId || generateNextId('PAY', db.payments.map((p) => p.id)),
+      montant: Number(body.montant),
+      mode: (body.mode as Payment['mode']) || 'virement',
+      reference: String(body.reference || ''),
+      banque: String(body.banque || ''),
+      datePaiement: typeof body.date_paiement === 'string' ? body.date_paiement : new Date().toISOString().split('T')[0],
+      actorId: auth.user.id,
+      justificatifUrl: typeof body.justificatif_url === 'string' ? body.justificatif_url : undefined,
+      idempotencyKey: idemKey,
     });
+    if (!plan.ok) return res.status(plan.status).json({ success: false, error: plan.error });
+    if (plan.replayed) {
+      return res.json({ success: true, replayed: true, data: plan.payment, invoice: plan.invoice });
+    }
+
+    const prevPayments = db.payments;
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+
+    db.payments = [plan.payment, ...db.payments];
+    db.invoices[invIdx] = plan.invoice;
+    const idemRecord = plan.idempotencyKey
+      ? {
+          key: plan.idempotencyKey,
+          scope: 'payment_record',
+          response: { payment_id: plan.payment.id, invoice_id: plan.invoice.id },
+        }
+      : undefined;
+    if (idemRecord) {
+      db.idempotencyKeys = {
+        ...prevIdem,
+        [idemRecord.key]: { scope: idemRecord.scope, response: idemRecord.response, createdAt: new Date().toISOString() },
+      };
+    }
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'paiement',
+      'Payments',
+      plan.payment.id,
+      { reste_a_payer: targetInvoice.reste_a_payer, statut: targetInvoice.statut },
+      {
+        invoice_id: plan.invoice.id,
+        montant: plan.payment.montant,
+        reste_a_payer: plan.invoice.reste_a_payer,
+        statut: plan.invoice.statut,
+      },
+      req.ip || 'server'
+    );
+
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () =>
+        recordPaymentTransactionInDb({
+          payment: plan.payment,
+          invoice: plan.invoice,
+          auditEntry,
+          idempotency: idemRecord,
+        }),
+      () => {
+        db.payments = prevPayments;
+        db.invoices = prevInvoices;
+        db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
+      }
+    );
     if (!saved) return;
-    res.status(201).json({ success: true, data: payment });
+    res.status(201).json({ success: true, data: plan.payment, invoice: plan.invoice });
   });
+
   app.put('/api/payments/:id', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.payments.findIndex((p) => p.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Paiement introuvable.' });
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validatePaymentFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.payments[idx];
-    db.payments[idx] = { ...prev, ...(body as any), id: prev.id };
+    const updated: Payment = { ...prev, ...(body as any), id: prev.id, invoice_id: prev.invoice_id, montant: prev.montant };
+    const prevPayments = db.payments;
+    const prevAuditLogs = db.auditLogs;
+    db.payments[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Payments',
+      prev.id,
+      { statut: prev.statut, reference: prev.reference },
+      { statut: updated.statut, reference: updated.reference },
+      req.ip || 'server'
+    );
     const saved = await persistOrRespondError(res, () => {
-      db.payments[idx] = prev;
+      db.payments = prevPayments;
+      db.auditLogs = prevAuditLogs;
     });
     if (!saved) return;
-    res.json({ success: true, data: db.payments[idx] });
+    res.json({ success: true, data: updated });
   });
 
-  // Expenses (Charges)
+  // Rule 5: Overdue invoice reminders (computed from DB dates + persisted sent reminders)
+  app.get('/api/reminders', enforcePermission('manage_reminders', 'manage_invoices', 'view_reports_exports'), async (req, res) => {
+    const today =
+      typeof req.query.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.today.trim())
+        ? req.query.today.trim()
+        : new Date().toISOString().split('T')[0];
+    const onlyEligible = req.query.eligible === 'true' || req.query.eligible === '1';
+
+    let history: PaymentReminder[] = Array.isArray(db.paymentReminders) ? db.paymentReminders : [];
+    try {
+      if (usePostgres && !persistOverride) {
+        history = await listPaymentRemindersFromDb();
+        db.paymentReminders = history;
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to list reminders: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
+    const overdueAll = computeOverdueReminders({
+      invoices: db.invoices,
+      clients: db.clients,
+      reminders: history,
+      settings: db.settings,
+      today,
+    });
+    const overdue = onlyEligible ? overdueAll.filter((r) => r.eligible_for_reminder) : overdueAll;
+    const page = applyOptionalPagination(overdue, req.query as Record<string, unknown>);
+    if (!page.valid) return res.status(400).json({ success: false, error: page.error });
+    res.json(
+      page.paginated
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset, history, reminder_delay_days: db.settings.reminder_delay_days }
+        : { success: true, data: page.data, history, reminder_delay_days: db.settings.reminder_delay_days }
+    );
+  });
+
+  app.post('/api/reminders', enforcePermission('manage_reminders', 'manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const invoiceId = typeof body.invoice_id === 'string' ? body.invoice_id.trim() : '';
+    const type = body.type === 'email' ? 'email' : body.type === 'whatsapp' ? 'whatsapp' : '';
+    if (!invoiceId || !type) {
+      return res.status(400).json({ success: false, error: 'invoice_id et type (whatsapp/email) sont obligatoires.' });
+    }
+    const invoice = db.invoices.find((i) => i.id === invoiceId);
+    if (!invoice) return res.status(404).json({ success: false, error: 'Facture introuvable.' });
+    if (invoice.type === 'avoir' || !['validée', 'payée partiellement'].includes(invoice.statut) || invoice.reste_a_payer <= 0) {
+      return res.status(409).json({ success: false, error: 'Cette facture ne nécessite pas de relance.' });
+    }
+
+    const rawHeaderKey = req.get('Idempotency-Key') || req.get('idempotency-key') || '';
+    const idemKey = rawHeaderKey.trim() || (typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '') || undefined;
+    const prevReminders = Array.isArray(db.paymentReminders) ? db.paymentReminders : [];
+    if (idemKey) {
+      const existing = prevReminders.find((r) => r.idempotency_key === idemKey);
+      if (existing) return res.json({ success: true, replayed: true, data: existing });
+    }
+
+    const client = db.clients.find((c) => c.id === invoice.client_id);
+    const reminder: PaymentReminder = {
+      id: `REM-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex')}`,
+      invoice_id: invoice.id,
+      client_id: invoice.client_id,
+      date_envoi: new Date().toISOString().replace('T', ' ').slice(0, 16),
+      type,
+      destinataire: sanitizeForSheet(
+        String(body.destinataire || (type === 'email' ? client?.email : client?.telephone) || '')
+      ),
+      message: sanitizeForSheet(String(body.message || '')).slice(0, 2000),
+      statut: 'envoyé',
+      ...(idemKey ? { idempotency_key: idemKey } : {}),
+    };
+
+    const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+    db.paymentReminders = [reminder, ...prevReminders];
+    const idemRecord = idemKey
+      ? { key: idemKey, scope: 'payment_reminder', response: { reminder_id: reminder.id, invoice_id: invoice.id } }
+      : undefined;
+    if (idemRecord) {
+      db.idempotencyKeys = {
+        ...prevIdem,
+        [idemRecord.key]: { scope: idemRecord.scope, response: idemRecord.response, createdAt: new Date().toISOString() },
+      };
+    }
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'PaymentReminders',
+      reminder.id,
+      null,
+      { invoice_id: reminder.invoice_id, client_id: reminder.client_id, type: reminder.type },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => createPaymentReminderWithAuditInDb({ reminder, auditEntry, idempotency: idemRecord }),
+      () => {
+        db.paymentReminders = prevReminders;
+        db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
+      }
+    );
+    if (!saved) return;
+    res.status(201).json({ success: true, data: reminder });
+  });
+
+  // Expenses (Charges) — audit logged & Drizzle persisted
   app.get('/api/expenses', enforcePermission('manage_expenses', 'view_reports_exports'), (req, res) => {
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const statut = typeof req.query.statut === 'string' ? req.query.statut.trim() : '';
     const categorieId = typeof req.query.categorie_id === 'string' ? req.query.categorie_id.trim() : '';
+    const projectId = typeof req.query.project_id === 'string' ? req.query.project_id.trim() : '';
     const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
     const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
     const rows = db.expenses.filter((e) => {
       if (statut && statut !== 'all' && e.statut !== statut) return false;
       if (categorieId && categorieId !== 'all' && e.categorie_id !== categorieId) return false;
+      if (projectId && projectId !== 'all' && e.project_id !== projectId) return false;
       if (from && e.date < from) return false;
       if (to && e.date > to) return false;
       if (search) {
@@ -3159,6 +3927,7 @@ export async function createExpressApp() {
     );
   });
   app.post('/api/expenses', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     if (!body.libelle) {
       return res.status(400).json({ success: false, error: 'Le libellé est obligatoire.' });
@@ -3169,27 +3938,88 @@ export async function createExpressApp() {
     if (requestedId && db.expenses.some((e) => e.id === requestedId)) {
       return res.status(409).json({ success: false, error: 'Une charge avec cet identifiant existe déjà.' });
     }
-    const expense = { ...(body as any), id: requestedId || generateNextId('EXP') };
-    db.expenses.unshift(expense);
-    const saved = await persistOrRespondError(res, () => {
-      db.expenses = db.expenses.filter((e) => e.id !== expense.id);
-    });
+    const montantHt = round2(Math.max(0, Number(body.montant_ht) || 0));
+    const tva = round2(Math.max(0, Number(body.tva) || 0));
+    const expense: Expense = {
+      ...(body as any),
+      id: requestedId || generateNextId('EXP', db.expenses.map((e) => e.id)),
+      libelle: sanitizeForSheet(String(body.libelle)),
+      fournisseur: sanitizeForSheet(String(body.fournisseur || '')),
+      montant_ht: montantHt,
+      tva,
+      montant_ttc: round2(montantHt + tva),
+      statut: body.statut === 'validée' ? 'validée' : 'en attente',
+      ...(body.statut === 'validée' ? { valide_par: auth.user.name } : {}),
+      created_at: new Date().toISOString().split('T')[0],
+    };
+    const prevExpenses = db.expenses;
+    const prevAuditLogs = db.auditLogs;
+    db.expenses = [expense, ...db.expenses];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'Expenses',
+      expense.id,
+      null,
+      { libelle: expense.libelle, montant_ttc: expense.montant_ttc, statut: expense.statut },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertExpenseWithAuditInDb(expense, auditEntry),
+      () => {
+        db.expenses = prevExpenses;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.status(201).json({ success: true, data: expense });
   });
   app.put('/api/expenses/:id', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.expenses.findIndex((e) => e.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Charge introuvable.' });
     const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
     const validCheck = validateExpenseFields(body);
     if (!validCheck.valid) return res.status(400).json({ success: false, error: validCheck.error });
     const prev = db.expenses[idx];
-    db.expenses[idx] = { ...prev, ...(body as any), id: prev.id };
-    const saved = await persistOrRespondError(res, () => {
-      db.expenses[idx] = prev;
-    });
+    const montantHt = body.montant_ht !== undefined ? round2(Math.max(0, Number(body.montant_ht) || 0)) : prev.montant_ht;
+    const tva = body.tva !== undefined ? round2(Math.max(0, Number(body.tva) || 0)) : prev.tva;
+    const nextStatut = (body.statut as Expense['statut']) || prev.statut;
+    const updated: Expense = {
+      ...prev,
+      ...(body as any),
+      id: prev.id,
+      libelle: body.libelle !== undefined ? sanitizeForSheet(String(body.libelle)) : prev.libelle,
+      fournisseur: body.fournisseur !== undefined ? sanitizeForSheet(String(body.fournisseur)) : prev.fournisseur,
+      montant_ht: montantHt,
+      tva,
+      montant_ttc: round2(montantHt + tva),
+      statut: nextStatut,
+      valide_par: nextStatut === 'validée' && prev.statut !== 'validée' ? auth.user.name : prev.valide_par,
+    };
+    const prevExpenses = db.expenses;
+    const prevAuditLogs = db.auditLogs;
+    db.expenses[idx] = updated;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      prev.statut !== 'validée' && updated.statut === 'validée' ? 'valider' : 'modifier',
+      'Expenses',
+      prev.id,
+      { statut: prev.statut, montant_ttc: prev.montant_ttc },
+      { statut: updated.statut, montant_ttc: updated.montant_ttc },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertExpenseWithAuditInDb(updated, auditEntry),
+      () => {
+        db.expenses = prevExpenses;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
-    res.json({ success: true, data: db.expenses[idx] });
+    res.json({ success: true, data: updated });
   });
 
   // Daily Reports (Rapports journaliers) — strict ownership isolation, Drizzle queries, server-side filters
@@ -3376,27 +4206,81 @@ export async function createExpressApp() {
           : prev.valide_par,
     };
     const prevReports = db.dailyReports;
+    const prevVisits = db.siteVisits;
+    const prevExpenses = db.expenses;
     const prevAuditLogs = db.auditLogs;
-    db.dailyReports[idx] = updated;
+    const prevIdem = db.idempotencyKeys || {};
+
+    let finalReport = updated;
+    let createdExpenses: Expense[] = [];
+    let idemEntries: Array<{ key: string; scope: string; response: Record<string, unknown> }> = [];
+    let updatedLinkedVisits: SiteVisit[] = [];
+
+    if (prev.statut !== 'validé' && updated.statut === 'validé') {
+      const linkedVisits = db.siteVisits.filter((v) => v.report_id === prev.id);
+      const expRes = buildExpensesFromDailyReportValidation({
+        report: updated,
+        linkedVisits,
+        existingExpenses: db.expenses,
+        usedIdempotencyKeys: new Set<string>(Object.keys(prevIdem)),
+        actorName: auth.user.name,
+      });
+      finalReport = expRes.updatedReport;
+      updatedLinkedVisits = expRes.updatedVisits;
+      createdExpenses = expRes.newExpenses;
+      idemEntries = expRes.idempotencyEntries;
+      if (updatedLinkedVisits.length > 0) {
+        const vMap = new Map(updatedLinkedVisits.map((v) => [v.id, v]));
+        db.siteVisits = db.siteVisits.map((v) => vMap.get(v.id) || v);
+      }
+      if (createdExpenses.length > 0) {
+        db.expenses = [...createdExpenses, ...db.expenses];
+      }
+      if (idemEntries.length > 0) {
+        const nextIdem = { ...prevIdem };
+        for (const k of idemEntries) {
+          nextIdem[k.key] = { scope: k.scope, response: k.response, createdAt: new Date().toISOString() };
+        }
+        db.idempotencyKeys = nextIdem;
+      }
+    }
+
+    db.dailyReports[idx] = finalReport;
     const auditEntry = appendServerAudit(
       { id: auth.user.id, name: auth.user.name },
-      prev.statut !== 'validé' && updated.statut === 'validé' ? 'valider' : 'modifier',
+      prev.statut !== 'validé' && finalReport.statut === 'validé' ? 'valider' : 'modifier',
       'DailyReports',
       prev.id,
       { statut: prev.statut },
-      { statut: updated.statut, commentaire_manager: updated.commentaire_manager },
+      {
+        statut: finalReport.statut,
+        commentaire_manager: finalReport.commentaire_manager,
+        ...(createdExpenses.length > 0 ? { expensesCreated: createdExpenses.length } : {}),
+      },
       req.ip || 'server'
     );
     const saved = await runDrizzleMutationOrRespondError(
       res,
-      () => upsertDailyReportWithAuditInDb(updated, auditEntry).then(() => undefined),
+      () =>
+        createdExpenses.length > 0 || updatedLinkedVisits.length > 0
+          ? validateDailyReportWithExpensesAndAuditInDb({
+              report: finalReport,
+              linkedVisits: updatedLinkedVisits,
+              expenses: createdExpenses,
+              auditEntry,
+              idempotencyEntries: idemEntries,
+            })
+          : upsertDailyReportWithAuditInDb(finalReport, auditEntry).then(() => undefined),
       () => {
         db.dailyReports = prevReports;
+        db.siteVisits = prevVisits;
+        db.expenses = prevExpenses;
         db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
       }
     );
     if (!saved) return;
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: finalReport, expenses: createdExpenses });
   });
 
   app.delete('/api/daily-reports/:id', enforcePermission('fill_daily_report', 'manage_team_reports'), async (req, res) => {
@@ -3659,55 +4543,55 @@ export async function createExpressApp() {
     const idx = db.siteVisits.findIndex((v) => v.id === req.params.id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Visite introuvable.' });
     const prev = db.siteVisits[idx];
-    const autoExpenses: Expense[] = [];
-    const validatedExpenses = (prev.expenses || []).map((exp) => {
-      if (exp.statut !== 'validé') {
-        const expId = `EXP-${Date.now().toString().slice(-6)}-${exp.id}`;
-        const autoExp: Expense = {
-          id: expId,
-          date: prev.date,
-          categorie_id: 'CAT-008',
-          libelle: `Frais déplacement (${exp.type}) - ${prev.motif}`,
-          fournisseur: 'Indemnités collaborateur',
-          montant_ht: exp.montant,
-          tva: 0,
-          montant_ttc: exp.montant,
-          mode_paiement: 'espèces',
-          recurrente: false,
-          source: 'déplacement',
-          visit_expense_id: exp.id,
-          statut: 'validée',
-          valide_par: auth.user.name,
-        };
-        autoExpenses.push(autoExp);
-        return { ...exp, statut: 'validé' as const, expense_id: expId };
-      }
-      return exp;
-    });
-    const updated: SiteVisit = { ...prev, expenses: validatedExpenses };
     const prevVisits = db.siteVisits;
     const prevExpenses = db.expenses;
     const prevAuditLogs = db.auditLogs;
+    const prevIdem = db.idempotencyKeys || {};
+
+    const resPlan = buildExpensesFromSiteVisitValidation({
+      visit: prev,
+      existingExpenses: db.expenses,
+      usedIdempotencyKeys: new Set<string>(Object.keys(prevIdem)),
+      actorName: auth.user.name,
+    });
+    const updated = resPlan.updatedVisit;
+    const autoExpenses = resPlan.newExpenses;
+
     db.siteVisits[idx] = updated;
     if (autoExpenses.length > 0) {
       db.expenses = [...autoExpenses, ...db.expenses];
     }
+    if (resPlan.idempotencyEntries.length > 0) {
+      const nextIdem = { ...prevIdem };
+      for (const k of resPlan.idempotencyEntries) {
+        nextIdem[k.key] = { scope: k.scope, response: k.response, createdAt: new Date().toISOString() };
+      }
+      db.idempotencyKeys = nextIdem;
+    }
+
     const auditEntry = appendServerAudit(
       { id: auth.user.id, name: auth.user.name },
       'valider',
       'SiteVisits',
       prev.id,
       null,
-      { expensesCreated: autoExpenses.length },
+      { expensesCreated: autoExpenses.length, project_id: prev.project_id || null },
       req.ip || 'server'
     );
     const saved = await runDrizzleMutationOrRespondError(
       res,
-      () => validateSiteVisitWithExpensesAndAuditInDb(updated, autoExpenses, auditEntry),
+      () =>
+        validateSiteVisitWithIdempotentExpensesInDb({
+          visit: updated,
+          expenses: autoExpenses,
+          auditEntry,
+          idempotencyEntries: resPlan.idempotencyEntries,
+        }),
       () => {
         db.siteVisits = prevVisits;
         db.expenses = prevExpenses;
         db.auditLogs = prevAuditLogs;
+        db.idempotencyKeys = prevIdem;
       }
     );
     if (!saved) return;
@@ -4036,6 +4920,7 @@ export async function createExpressApp() {
     res.json({ success: true, data: db.settings });
   });
   app.put('/api/settings', enforcePermission('manage_settings'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
       return res.status(400).json({ success: false, error: 'Paramètres invalides.' });
     }
@@ -4051,22 +4936,111 @@ export async function createExpressApp() {
       }
     }
     const prevSettings = db.settings;
-    db.settings = { ...prevSettings, ...sanitizedSettings };
-    const saved = await persistOrRespondError(res, () => {
-      db.settings = prevSettings;
-    });
+    const prevAuditLogs = db.auditLogs;
+    const nextSettings = { ...prevSettings, ...sanitizedSettings };
+    db.settings = nextSettings;
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Settings',
+      'GLOBAL',
+      { company_name: prevSettings.company_name, default_vat_rate: prevSettings.default_vat_rate, reminder_delay_days: prevSettings.reminder_delay_days },
+      sanitizedSettings as Record<string, unknown>,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => saveSettingsWithAuditInDb(nextSettings, auditEntry),
+      () => {
+        db.settings = prevSettings;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
     if (!saved) return;
     res.json({ success: true, data: db.settings });
   });
 
-  // Audit logs (read-only to clients except constrained, rate-limited, retention-capped append endpoint)
-  app.get('/api/audit-logs', enforcePermission('view_audit_log', 'manage_settings', 'manage_users'), (req, res) => {
-    const page = applyOptionalPagination(db.auditLogs, req.query as Record<string, unknown>);
+  // Dashboard KPIs computed directly from DB / server state with RBAC redaction
+  app.get('/api/dashboard/kpis', enforcePermission('view_dashboard'), (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const rawPeriod = typeof req.query.period === 'string' ? req.query.period.trim() : 'mois';
+    const period: 'mois' | 'trimestre' | 'annee' =
+      rawPeriod === 'trimestre' || rawPeriod === 'annee' ? rawPeriod : 'mois';
+    const roleKey = String(auth.user.role || '').toLowerCase();
+    const canViewFinance =
+      hasPermission(auth.user.role, 'manage_invoices', db.roles) ||
+      hasPermission(auth.user.role, 'manage_expenses', db.roles) ||
+      hasPermission(auth.user.role, 'view_reports_exports', db.roles) ||
+      ['super_admin', 'admin', 'comptable', 'commercial', 'cashier'].includes(roleKey);
+    const canViewProfit = ['super_admin', 'admin'].includes(roleKey);
+    const canViewPayroll =
+      ['super_admin', 'admin', 'rh', 'comptable'].includes(roleKey) ||
+      hasPermission(auth.user.role, 'manage_payroll', db.roles);
+
+    const kpis = computeDashboardKpis({
+      invoices: db.invoices,
+      payments: db.payments,
+      expenses: db.expenses,
+      employees: db.employees,
+      contracts: db.contracts,
+      dailyReports: db.dailyReports,
+      siteVisits: db.siteVisits,
+      clients: db.clients,
+      settings: db.settings,
+      period,
+      permissions: { canViewFinance, canViewProfit, canViewPayroll },
+    });
+    res.json({ success: true, data: kpis });
+  });
+
+  // Audit logs (server-side filters + indexed Drizzle query + pagination)
+  app.get('/api/audit-logs', enforcePermission('view_audit_log', 'manage_settings', 'manage_users'), async (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    const table = typeof req.query.table === 'string' ? req.query.table.trim() : '';
+    const action = typeof req.query.action === 'string' ? req.query.action.trim() : '';
+    const userId = typeof req.query.user_id === 'string' ? req.query.user_id.trim() : '';
+    const from = typeof req.query.from === 'string' ? req.query.from.trim() : '';
+    const to = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+
+    let rows: AuditLogEntry[];
+    try {
+      if (usePostgres && !persistOverride) {
+        rows = await listAuditLogsFilteredFromDb({
+          search: search || undefined,
+          table: table || undefined,
+          action: action || undefined,
+          userId: userId || undefined,
+          from: from || undefined,
+          to: to || undefined,
+        });
+      } else {
+        const term = search.toLowerCase();
+        const toEnd = to && to.length === 10 ? `${to} 23:59:59` : to;
+        rows = db.auditLogs.filter((log) => {
+          if (table && table !== 'all' && log.table !== table) return false;
+          if (action && action !== 'all' && log.action !== action) return false;
+          if (userId && userId !== 'all' && log.user_id !== userId) return false;
+          if (from && log.horodatage < from) return false;
+          if (toEnd && log.horodatage > toEnd) return false;
+          if (term) {
+            const hay = `${log.id || ''} ${log.user_name || ''} ${log.user_id || ''} ${log.table || ''} ${log.enregistrement_id || ''} ${log.action || ''}`.toLowerCase();
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        });
+      }
+    } catch (err) {
+      console.error(`[DEVNAPP Server] Failed to filter audit logs: ${sanitizeServerErrorName(err)}`);
+      return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+    }
+
+    const tables = Array.from(new Set(db.auditLogs.map((l) => l.table))).sort();
+    const page = applyOptionalPagination(rows, req.query as Record<string, unknown>);
     if (!page.valid) return res.status(400).json({ success: false, error: page.error });
     res.json(
       page.paginated
-        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset }
-        : { success: true, data: page.data }
+        ? { success: true, data: page.data, total: page.total, limit: page.limit, offset: page.offset, tables }
+        : { success: true, data: page.data, tables }
     );
   });
   app.post('/api/audit-logs', requireAuth, auditLogAppendLimiter, async (req, res) => {

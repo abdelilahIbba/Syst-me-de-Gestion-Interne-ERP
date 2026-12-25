@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { formatDH, round2, checkContractExpiration } from '../utils/calculations';
@@ -38,35 +38,59 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
     siteVisits,
     clients,
     payrolls,
+    fetchDashboardKpis,
   } = useApp();
   const { t, locale, isRTL } = useI18n();
 
   const [period, setPeriod] = useState<'mois' | 'trimestre' | 'annee'>('mois');
+  const [serverKpis, setServerKpis] = useState<Awaited<ReturnType<typeof fetchDashboardKpis>>['data'] | null>(null);
+  const [kpiError, setKpiError] = useState<string | null>(null);
   const role = currentUser.role;
 
-  // 1. Calculations
-  // Total encaissé (revenu réel = paiements encaissés selon Règle 3 & Section 5.8)
-  const totalRevenusEncaisses = payments
-    .filter((p) => p.statut === 'encaissé')
-    .reduce((sum, p) => sum + p.montant, 0);
+  useEffect(() => {
+    let active = true;
+    setKpiError(null);
+    fetchDashboardKpis(period).then((res) => {
+      if (!active) return;
+      if (res.success && res.data) {
+        setServerKpis(res.data);
+      } else {
+        setKpiError(res.error || 'Impossible de charger les indicateurs.');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [period, invoices.length, payments.length, expenses.length, payrolls.length, contracts.length]);
 
-  // CA facturé (somme des factures validées/payées)
-  const caFacture = invoices
-    .filter((i) => ['validée', 'payée', 'payée partiellement'].includes(i.statut) && i.type !== 'avoir')
-    .reduce((sum, i) => sum + i.total_ttc, 0);
+  // 1. Server-computed KPIs with immediate local fallback during initial load
+  const totalRevenusEncaisses = serverKpis
+    ? serverKpis.total_revenus_encaisses
+    : payments
+        .filter((p) => p.statut === 'encaissé')
+        .reduce((sum, p) => sum + p.montant, 0);
 
-  // Charges totales validées (salaires inclus, Section 5.8)
-  const chargesTotales = expenses
-    .filter((e) => e.statut === 'validée')
-    .reduce((sum, e) => sum + e.montant_ttc, 0);
+  const caFacture = serverKpis
+    ? serverKpis.ca_facture
+    : invoices
+        .filter((i) => ['validée', 'payée', 'payée partiellement'].includes(i.statut) && i.type !== 'avoir')
+        .reduce((sum, i) => sum + i.total_ttc, 0);
 
-  // Bénéfice net (Section 5.8 & R11: Revenus encaissés - charges totales)
-  const beneficeNet = round2(totalRevenusEncaisses - chargesTotales);
+  const chargesTotales = serverKpis
+    ? serverKpis.charges_totales
+    : expenses
+        .filter((e) => e.statut === 'validée')
+        .reduce((sum, e) => sum + e.montant_ttc, 0);
 
-  // Impayés (reste à payer des factures validées)
-  const totalImpayes = invoices
-    .filter((i) => ['validée', 'payée partiellement'].includes(i.statut))
-    .reduce((sum, i) => sum + i.reste_a_payer, 0);
+  const beneficeNet = serverKpis
+    ? serverKpis.benefice_net
+    : round2(totalRevenusEncaisses - chargesTotales);
+
+  const totalImpayes = serverKpis
+    ? serverKpis.total_impayes
+    : invoices
+        .filter((i) => ['validée', 'payée partiellement'].includes(i.statut))
+        .reduce((sum, i) => sum + i.reste_a_payer, 0);
 
   // Factures en retard
   const todayStr = new Date().toISOString().split('T')[0];
@@ -76,7 +100,10 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
       i.date_echeance < todayStr &&
       i.reste_a_payer > 0
   );
-  const montantRetard = facturesEnRetard.reduce((sum, i) => sum + i.reste_a_payer, 0);
+  const overdueCount = serverKpis ? serverKpis.factures_en_retard_count : facturesEnRetard.length;
+  const montantRetard = serverKpis
+    ? serverKpis.montant_retard
+    : facturesEnRetard.reduce((sum, i) => sum + i.reste_a_payer, 0);
 
   // Contrats à renouveler (< 60 jours)
   const contratsARenouveler = contracts.filter((c) => {
@@ -85,38 +112,56 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
   });
 
   // Masse salariale
-  const masseSalariale = employees
-    .filter((e) => e.statut === 'actif')
-    .reduce((sum, e) => sum + e.salaire_brut_base, 0);
-  const ratioMasseSalariale = totalRevenusEncaisses > 0 ? Math.round((masseSalariale / totalRevenusEncaisses) * 100) : 0;
+  const masseSalariale = serverKpis
+    ? serverKpis.masse_salariale
+    : employees
+        .filter((e) => e.statut === 'actif')
+        .reduce((sum, e) => sum + e.salaire_brut_base, 0);
+  const ratioMasseSalariale = serverKpis
+    ? serverKpis.ratio_masse_salariale
+    : totalRevenusEncaisses > 0
+    ? Math.round((masseSalariale / totalRevenusEncaisses) * 100)
+    : 0;
 
   // Frais en attente
-  const fraisEnAttente = siteVisits.reduce((acc, v) => {
-    const p = (v.expenses || []).filter((e) => e.statut === 'en attente').reduce((s, e) => s + e.montant, 0);
-    return acc + p;
-  }, 0);
+  const fraisEnAttente = serverKpis
+    ? serverKpis.frais_en_attente
+    : siteVisits.reduce((acc, v) => {
+        const p = (v.expenses || []).filter((e) => e.statut === 'en attente').reduce((s, e) => s + e.montant, 0);
+        return acc + p;
+      }, 0);
 
   // Activité du jour
   const activeEmps = employees.filter((e) => e.statut === 'actif');
-  const reportsToday = dailyReports.filter((r) => r.date === todayStr || r.date === '2026-10-31');
-  const missingReportsCount = Math.max(0, activeEmps.length - reportsToday.length);
+  const reportsToday = dailyReports.filter((r) => r.date === todayStr);
+  const missingReportsCount = serverKpis
+    ? serverKpis.missing_reports_count
+    : Math.max(0, activeEmps.length - reportsToday.length);
 
-  // Top 5 Clients par chiffre d'affaires encaissé
-  const clientsRevenueMap = new Map<string, number>();
-  payments.forEach((p) => {
-    if (p.statut === 'encaissé') {
-      const cur = clientsRevenueMap.get(p.client_id) || 0;
-      clientsRevenueMap.set(p.client_id, cur + p.montant);
-    }
-  });
-
-  const topClients = Array.from(clientsRevenueMap.entries())
-    .map(([clientId, amount]) => ({
-      client: clients.find((c) => c.id === clientId),
-      amount,
-    }))
-    .sort((a, b) => b.amount - a.amount)
-    .slice(0, 5);
+  // Top 5 Clients par chiffre d'affaires (server-computed when available)
+  const topClients = serverKpis?.top_clients?.length
+    ? serverKpis.top_clients.map((item) => ({
+        client: clients.find((c) => c.id === item.client_id),
+        amount: item.amount,
+        fallbackName: item.raison_sociale,
+      }))
+    : (() => {
+        const clientsRevenueMap = new Map<string, number>();
+        payments.forEach((p) => {
+          if (p.statut === 'encaissé') {
+            const cur = clientsRevenueMap.get(p.client_id) || 0;
+            clientsRevenueMap.set(p.client_id, cur + p.montant);
+          }
+        });
+        return Array.from(clientsRevenueMap.entries())
+          .map(([clientId, amount]) => ({
+            client: clients.find((c) => c.id === clientId),
+            amount,
+            fallbackName: undefined as string | undefined,
+          }))
+          .sort((a, b) => b.amount - a.amount)
+          .slice(0, 5);
+      })();
 
   return (
     <div className="space-y-6">
@@ -167,6 +212,12 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
           </button>
         </div>
       </div>
+
+      {kpiError && (
+        <div className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[16px] text-xs font-medium">
+          {kpiError}
+        </div>
+      )}
 
       {/* Main KPI Grid (Role-tailored & full for Admin) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -252,7 +303,7 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
             {formatDH(totalImpayes)}
           </div>
           <div className="text-xs text-[#9F1239] mt-2 font-medium">
-            {t('dash.kpi.overdueCount', { count: facturesEnRetard.length, amount: formatDH(montantRetard) })}
+            {t('dash.kpi.overdueCount', { count: overdueCount, amount: formatDH(montantRetard) })}
           </div>
         </div>
       </div>
@@ -399,7 +450,7 @@ export const DashboardView: React.FC<{ onNavigate: (tab: any) => void }> = ({ on
                   <span className="w-6 h-6 rounded-[8px] bg-[#E5EDF8] border border-[#CDDCEF] text-[#3B4F73] flex items-center justify-center font-mono font-semibold text-[11px]">#{idx + 1}</span>
                   <div className="min-w-0">
                     <div className="font-semibold text-[#0D1B38] truncate">
-                      {item.client?.raison_sociale || t('common.unknownClient')}
+                      {item.client?.raison_sociale || item.fallbackName || t('common.unknownClient')}
                     </div>
                     <div className="text-[11px] text-[#5F7394]">{item.client?.ville || 'Maroc'}</div>
                   </div>

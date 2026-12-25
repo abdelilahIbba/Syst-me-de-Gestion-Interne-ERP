@@ -45,6 +45,12 @@ export const SettingsView: React.FC = () => {
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>(getInitialTab);
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saved, setSaved] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setForm({ ...settings });
+  }, [settings]);
 
   // Automatically switch to a permitted sub-tab if permissions change
   useEffect(() => {
@@ -57,11 +63,25 @@ export const SettingsView: React.FC = () => {
     }
   }, [canManageSettings, canManageUsers, canManageRoles, activeSubTab]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    updateSettings(form);
-    setSaved(true);
-    setTimeout(() => setSaved(false), 4000);
+    setSaving(true);
+    setErrorMsg(null);
+    setSaved(false);
+    try {
+      const res = await updateSettings(form);
+      if (!res.success) {
+        setErrorMsg(res.error || 'Échec de l’enregistrement des paramètres.');
+        return;
+      }
+      if (res.settings) {
+        setForm({ ...res.settings });
+      }
+      setSaved(true);
+      setTimeout(() => setSaved(false), 4000);
+    } finally {
+      setSaving(false);
+    }
   };
 
   const subTabs: Array<{ id: SettingsSubTab; label: string; icon: React.ComponentType<{ className?: string }>; visible: boolean }> = [
@@ -111,6 +131,11 @@ export const SettingsView: React.FC = () => {
       {/* Tab 1: General Company & Moroccan Fiscal Settings */}
       {activeSubTab === 'general' && canManageSettings && (
         <div className="space-y-6 max-w-4xl">
+          {errorMsg && (
+            <div className="p-4 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[18px] text-xs flex items-center gap-2 shadow-xs">
+              <span className="font-semibold">{errorMsg}</span>
+            </div>
+          )}
           {saved && (
             <div className="p-4 bg-[#DCF4E8] border border-[#A7DFC3] text-[#0E6245] rounded-[18px] text-xs flex items-center gap-2 shadow-xs">
               <CheckCircle2 className="w-4 h-4 text-[#0E6245] shrink-0" />
@@ -328,7 +353,8 @@ export const SettingsView: React.FC = () => {
             <div className="flex justify-end">
               <button
                 type="submit"
-                className="ios-btn-primary w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 min-h-[42px] text-xs whitespace-nowrap shrink-0"
+                disabled={saving}
+                className="ios-btn-primary w-full sm:w-auto flex items-center justify-center gap-2 px-6 py-2.5 min-h-[42px] text-xs whitespace-nowrap shrink-0 disabled:opacity-50"
               >
                 <Save className="w-4 h-4" />
                 <span>{t('settings.saveBtn')}</span>

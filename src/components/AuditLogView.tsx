@@ -3,22 +3,68 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { AuditLogEntry } from '../types';
-import { Search } from 'lucide-react';
+import { Search, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react';
+
+const PAGE_SIZE = 25;
 
 export const AuditLogView: React.FC = () => {
-  const { auditLogs } = useApp();
+  const { auditLogs, fetchAuditLogs } = useApp();
   const { t } = useI18n();
 
   const [searchTerm, setSearchTerm] = useState('');
   const [filterAction, setFilterAction] = useState('all');
   const [filterTable, setFilterTable] = useState('all');
+  const [filterFrom, setFilterFrom] = useState('');
+  const [filterTo, setFilterTo] = useState('');
+  const [page, setPage] = useState(0);
+  const [serverLogs, setServerLogs] = useState<AuditLogEntry[]>(auditLogs);
+  const [total, setTotal] = useState(auditLogs.length);
+  const [serverTables, setServerTables] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
 
-  const tables = Array.from(new Set(auditLogs.map((l) => l.table)));
+  const loadLogs = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchAuditLogs({
+        search: searchTerm,
+        action: filterAction,
+        table: filterTable,
+        from: filterFrom || undefined,
+        to: filterTo || undefined,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
+      });
+      if (!res.success) {
+        setErrorMsg(res.error || 'Impossible de charger le journal d’audit.');
+        return;
+      }
+      setServerLogs(res.data);
+      setTotal(res.total);
+      if (res.tables.length > 0) {
+        setServerTables(res.tables);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchAuditLogs, searchTerm, filterAction, filterTable, filterFrom, filterTo, page]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      loadLogs();
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [loadLogs]);
+
+  const tables = serverTables.length > 0
+    ? serverTables
+    : Array.from(new Set(serverLogs.map((l) => l.table)));
 
   const translateAuditAction = (action: AuditLogEntry['action']) => {
     switch (action) {
@@ -37,29 +83,36 @@ export const AuditLogView: React.FC = () => {
     }
   };
 
-  const filteredLogs = auditLogs.filter((log) => {
-    const term = searchTerm.toLowerCase();
-    const matchesSearch =
-      log.user_name.toLowerCase().includes(term) ||
-      log.table.toLowerCase().includes(term) ||
-      log.enregistrement_id.toLowerCase().includes(term) ||
-      log.id.toLowerCase().includes(term);
-    const matchesAction = filterAction === 'all' || log.action === filterAction;
-    const matchesTable = filterTable === 'all' || log.table === filterTable;
-    return matchesSearch && matchesAction && matchesTable;
-  });
-
-  const selectedLog = auditLogs.find((l) => l.id === selectedEntryId) || filteredLogs[0];
+  const filteredLogs = serverLogs;
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const selectedLog = filteredLogs.find((l) => l.id === selectedEntryId) || filteredLogs[0];
 
   return (
     <div className="space-y-6">
       {/* Top Bar */}
-      <div>
-        <h2 className="text-xl sm:text-[22px] font-bold text-[#0D1B38] tracking-[-0.02em]">{t('audit.title')}</h2>
-        <div className="text-xs text-[#546A8E] mt-0.5">
-          {t('audit.subtitle')}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-xl sm:text-[22px] font-bold text-[#0D1B38] tracking-[-0.02em]">{t('audit.title')}</h2>
+          <div className="text-xs text-[#546A8E] mt-0.5">
+            {t('audit.subtitle')}
+          </div>
         </div>
+        <button
+          type="button"
+          onClick={() => loadLogs()}
+          disabled={loading}
+          className="ios-btn-secondary flex items-center gap-1.5 px-3 py-1.5 text-xs"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <span>{total}</span>
+        </button>
       </div>
+
+      {errorMsg && (
+        <div className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[16px] text-xs font-medium">
+          {errorMsg}
+        </div>
+      )}
 
       {/* Filter and Search Bar */}
       <div className="ios-card flex flex-wrap items-center gap-2.5 p-3.5">
@@ -69,14 +122,20 @@ export const AuditLogView: React.FC = () => {
             type="text"
             placeholder={t('audit.searchPlaceholder')}
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => {
+              setPage(0);
+              setSearchTerm(e.target.value);
+            }}
             className="ios-input w-full ps-9 pe-3 py-2 text-xs placeholder:text-[#647BA0]"
           />
         </div>
 
         <select
           value={filterAction}
-          onChange={(e) => setFilterAction(e.target.value)}
+          onChange={(e) => {
+            setPage(0);
+            setFilterAction(e.target.value);
+          }}
           className="ios-input text-xs py-2 px-3 text-[#1C2E4F]"
         >
           <option value="all">{t('audit.allActions')}</option>
@@ -89,7 +148,10 @@ export const AuditLogView: React.FC = () => {
 
         <select
           value={filterTable}
-          onChange={(e) => setFilterTable(e.target.value)}
+          onChange={(e) => {
+            setPage(0);
+            setFilterTable(e.target.value);
+          }}
           className="ios-input text-xs py-2 px-3 text-[#1C2E4F]"
         >
           <option value="all">{t('audit.allTables')}</option>
@@ -99,12 +161,31 @@ export const AuditLogView: React.FC = () => {
             </option>
           ))}
         </select>
+
+        <input
+          type="date"
+          value={filterFrom}
+          onChange={(e) => {
+            setPage(0);
+            setFilterFrom(e.target.value);
+          }}
+          className="ios-input text-xs py-2 px-2.5 text-[#1C2E4F]"
+        />
+        <input
+          type="date"
+          value={filterTo}
+          onChange={(e) => {
+            setPage(0);
+            setFilterTo(e.target.value);
+          }}
+          className="ios-input text-xs py-2 px-2.5 text-[#1C2E4F]"
+        />
       </div>
 
       {/* Split View: Table on Left / JSON Diff on Right */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6">
         {/* Table of logs (7 cols) */}
-        <div className="lg:col-span-7 min-w-0 ios-card overflow-hidden">
+        <div className="lg:col-span-7 min-w-0 ios-card overflow-hidden flex flex-col">
           <div className="overflow-x-auto max-h-[400px] lg:max-h-[650px] overflow-y-auto">
             <table className="w-full text-start text-xs">
               <thead className="bg-[#E6EEF8] text-[#455B80] font-semibold border-b border-[#CFDDED] sticky top-0 z-10">
@@ -117,6 +198,13 @@ export const AuditLogView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#DCE6F3]">
+                {filteredLogs.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-10 text-center text-xs text-[#546A8E]">
+                      {loading ? '...' : t('audit.selectPrompt')}
+                    </td>
+                  </tr>
+                )}
                 {filteredLogs.map((log) => {
                   const isSelected = selectedLog?.id === log.id;
 
@@ -165,6 +253,32 @@ export const AuditLogView: React.FC = () => {
                 })}
               </tbody>
             </table>
+          </div>
+          {/* Pagination bar */}
+          <div className="px-3.5 py-2.5 border-t border-[#DCE6F3] flex items-center justify-between text-xs text-[#546A8E] bg-[#F4F8FD]">
+            <span>
+              {page + 1} / {totalPages} ({total})
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={page === 0 || loading}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                className="ios-btn-secondary p-1.5 disabled:opacity-40"
+                aria-label="Previous page"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={page + 1 >= totalPages || loading}
+                onClick={() => setPage((p) => p + 1)}
+                className="ios-btn-secondary p-1.5 disabled:opacity-40"
+                aria-label="Next page"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 

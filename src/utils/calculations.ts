@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { AppSettings, Employee, InvoiceItem, Payroll, SiteVisit } from '../types';
+import { AppSettings, AttendanceRecord, Employee, InvoiceItem, Payroll, SiteVisit } from '../types';
 
 /**
  * Format an amount in Moroccan Dirham (MAD / DH)
@@ -229,6 +229,7 @@ export function buildMonthlyPayrollBatch(params: {
   employees: Employee[];
   siteVisits: SiteVisit[];
   existingPayrolls: Payroll[];
+  attendanceRecords?: AttendanceRecord[];
   settings?: Partial<AppSettings>;
   today?: string;
 }): {
@@ -242,6 +243,7 @@ export function buildMonthlyPayrollBatch(params: {
     employees,
     siteVisits,
     existingPayrolls,
+    attendanceRecords = [],
     settings,
     today = new Date().toISOString().split('T')[0],
   } = params;
@@ -287,12 +289,45 @@ export function buildMonthlyPayrollBatch(params: {
         return acc + sum;
       }, 0);
 
+    // Aggregate attendance records for this employee and month
+    const empAtt = attendanceRecords.filter(
+      (a) => a.employee_id === emp.id && a.date.startsWith(monthStr)
+    );
+    const presentDays = empAtt.filter((a) => a.status === 'present').length;
+    const remoteDays = empAtt.filter((a) => a.status === 'remote').length;
+    const lateDays = empAtt.filter((a) => a.status === 'late').length;
+    const excusedDays = empAtt.filter((a) => a.status === 'excused').length;
+    const unexcusedAbsentDays = empAtt.filter((a) => a.status === 'absent').length;
+    const dailyRate = emp.salaire_brut_base > 0 ? emp.salaire_brut_base / 26 : 0;
+    const absenceDeduction = round2(unexcusedAbsentDays * dailyRate);
+
     const primes = existing?.primes || 0;
     const heuresSup = existing?.heures_sup || 0;
     const avances = existing?.avances || 0;
-    const autresRetenues = existing?.autres_retenues || 0;
+    const prevAbsenceDeduction = existing?.attendance_summary?.absence_deduction || 0;
+    const manualOtherDeductions = Math.max(
+      0,
+      round2((existing?.autres_retenues || 0) - prevAbsenceDeduction)
+    );
+    const autresRetenues =
+      empAtt.length > 0
+        ? round2(manualOtherDeductions + absenceDeduction)
+        : existing?.autres_retenues || 0;
     const indemnitesDeplacement =
       visitExpensesTotal > 0 ? round2(visitExpensesTotal) : existing?.indemnites_deplacement || 0;
+
+    const attendanceSummary =
+      empAtt.length > 0
+        ? {
+            month: monthStr,
+            present_days: presentDays,
+            remote_days: remoteDays,
+            late_days: lateDays,
+            excused_days: excusedDays,
+            unexcused_absent_days: unexcusedAbsentDays,
+            absence_deduction: absenceDeduction,
+          }
+        : existing?.attendance_summary;
 
     const calc = calculateMoroccanPayroll({
       baseSalary: emp.salaire_brut_base,
@@ -318,6 +353,7 @@ export function buildMonthlyPayrollBatch(params: {
         autres_retenues: calc.autresRetenues,
         avances: calc.avances,
         net_a_payer: calc.netAPayer,
+        ...(attendanceSummary ? { attendance_summary: attendanceSummary } : {}),
       });
     } else {
       created += 1;
@@ -336,6 +372,7 @@ export function buildMonthlyPayrollBatch(params: {
         avances: calc.avances,
         net_a_payer: calc.netAPayer,
         statut: 'brouillon',
+        ...(attendanceSummary ? { attendance_summary: attendanceSummary } : {}),
         created_at: today,
       });
     }

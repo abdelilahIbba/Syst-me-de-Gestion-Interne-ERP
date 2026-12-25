@@ -127,8 +127,24 @@ interface AppContextType {
   cancelPack: (contractId: string, motif?: string) => Promise<{ success: boolean; error?: string }>;
   cancelExtras: (invoiceId: string, itemId?: string, motif?: string) => Promise<{ success: boolean; error?: string }>;
   settings: AppSettings;
-  updateSettings: (newSettings: Partial<AppSettings>) => void;
+  updateSettings: (newSettings: Partial<AppSettings>) => Promise<{ success: boolean; error?: string; settings?: AppSettings }>;
   auditLogs: AuditLogEntry[];
+  fetchAuditLogs: (params?: {
+    search?: string;
+    table?: string;
+    action?: string;
+    user_id?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => Promise<{
+    success: boolean;
+    data: AuditLogEntry[];
+    total: number;
+    tables: string[];
+    error?: string;
+  }>;
   logAction: (action: AuditLogEntry['action'], table: string, id: string, oldVal?: unknown, newVal?: unknown) => void;
 
   // Employees & Payroll
@@ -204,19 +220,81 @@ interface AppContextType {
   invoices: Invoice[];
   quotes: Quote[];
   payments: Payment[];
-  createInvoice: (inv: Omit<Invoice, 'id' | 'numero' | 'statut' | 'montant_paye' | 'reste_a_payer'>) => Invoice;
-  updateDraftInvoice: (id: string, inv: Partial<Invoice>) => { success: boolean; error?: string };
-  validateInvoice: (id: string) => { success: boolean; error?: string; invoice?: Invoice };
-  createCreditNote: (originInvoiceId: string, amount: number, motif: string) => Invoice;
-  registerPayment: (payment: Omit<Payment, 'id' | 'statut'>) => { success: boolean; error?: string; payment?: Payment };
-  createQuote: (q: Omit<Quote, 'id' | 'numero' | 'statut'>) => Quote;
-  convertQuoteToInvoice: (quoteId: string) => Invoice;
+  createInvoice: (inv: Omit<Invoice, 'id' | 'numero' | 'statut' | 'montant_paye' | 'reste_a_payer'>) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
+  updateDraftInvoice: (id: string, inv: Partial<Invoice>) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
+  validateInvoice: (id: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
+  createCreditNote: (originInvoiceId: string, amount: number, motif: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
+  registerPayment: (payment: Omit<Payment, 'id' | 'statut'>, idempotencyKey?: string) => Promise<{ success: boolean; error?: string; payment?: Payment; invoice?: Invoice }>;
+  createQuote: (q: Omit<Quote, 'id' | 'numero' | 'statut'>) => Promise<{ success: boolean; error?: string; quote?: Quote }>;
+  convertQuoteToInvoice: (quoteId: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice; quote?: Quote; alreadyConverted?: boolean }>;
+
+  // Reminders & Dashboard KPIs
+  fetchReminders: (params?: { eligible?: boolean; limit?: number; offset?: number }) => Promise<{
+    success: boolean;
+    data: Array<{
+      invoice_id: string;
+      numero: string;
+      client_id: string;
+      client_name: string;
+      client_email: string;
+      client_phone: string;
+      contact_nom: string;
+      date_emission: string;
+      date_echeance: string;
+      total_ttc: number;
+      reste_a_payer: number;
+      days_overdue: number;
+      eligible_for_reminder: boolean;
+      reminders_sent_count: number;
+      last_reminder_date: string | null;
+    }>;
+    history: Array<{
+      id: string;
+      invoice_id: string;
+      client_id: string;
+      date_envoi: string;
+      type: 'email' | 'whatsapp';
+      destinataire: string;
+      message: string;
+      statut: 'envoyé' | 'lu' | 'en attente';
+    }>;
+    total: number;
+    error?: string;
+  }>;
+  logPaymentReminder: (
+    payload: { invoice_id: string; type: 'email' | 'whatsapp'; destinataire?: string; message?: string },
+    idempotencyKey?: string
+  ) => Promise<{ success: boolean; error?: string; reminder?: any }>;
+  fetchDashboardKpis: (period: 'mois' | 'trimestre' | 'annee') => Promise<{
+    success: boolean;
+    data?: {
+      period: 'mois' | 'trimestre' | 'annee';
+      asOf: string;
+      total_revenus_encaisses: number;
+      total_revenus_periode: number;
+      ca_facture: number;
+      charges_totales: number;
+      benefice_net: number;
+      total_impayes: number;
+      factures_en_retard_count: number;
+      montant_retard: number;
+      contrats_a_renouveler_count: number;
+      active_employees_count: number;
+      masse_salariale: number;
+      ratio_masse_salariale: number;
+      frais_en_attente: number;
+      reports_today_count: number;
+      missing_reports_count: number;
+      top_clients: Array<{ client_id: string; raison_sociale: string; ville: string; amount: number }>;
+    };
+    error?: string;
+  }>;
 
   // Expenses
   expenses: Expense[];
   expenseCategories: ExpenseCategory[];
-  addExpense: (exp: Omit<Expense, 'id'>) => Expense;
-  validateExpense: (id: string) => void;
+  addExpense: (exp: Omit<Expense, 'id'>) => Promise<{ success: boolean; error?: string; expense?: Expense }>;
+  validateExpense: (id: string) => Promise<{ success: boolean; error?: string; expense?: Expense }>;
 
   // Daily Reports, Group Attendance & Site Visits
   dailyReports: DailyReport[];
@@ -483,17 +561,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const payload: Record<string, unknown> = {};
       const can = (perm: PermissionKey) => hasPermission(currentUser.role, perm, roles);
 
-      if (can('manage_settings')) payload.settings = settings;
-      // Note: employees, employeeHistory, clients, projects, contracts, payrolls,
-      // dailyReports, attendanceRecords, and siteVisits persist directly via REST endpoints
-      if (can('manage_invoices')) {
-        payload.invoices = invoices;
-        payload.payments = payments;
-        payload.counters = counters;
-      }
-      if (can('manage_quotes')) payload.quotes = quotes;
+      // Note: settings, employees, employeeHistory, clients, projects, contracts, payrolls,
+      // invoices, quotes, payments, expenses, counters, dailyReports, attendanceRecords,
+      // and siteVisits now persist directly via dedicated REST endpoints.
       if (can('manage_expenses')) {
-        payload.expenses = expenses;
         payload.expenseCategories = expenseCategories;
       }
 
@@ -529,13 +600,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     sessionToken,
     currentUser.role,
     roles,
-    settings,
-    invoices,
-    quotes,
-    payments,
-    expenses,
     expenseCategories,
-    counters,
   ]);
 
   const clearAuthNotice = () => setAuthNotice(null);
@@ -1095,10 +1160,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
-  const updateSettings = (newSettings: Partial<AppSettings>) => {
-    const old = { ...settings };
-    setSettings((prev) => ({ ...prev, ...newSettings }));
-    logAction('modifier', 'Settings', 'GLOBAL', old, newSettings);
+  const updateSettings = async (
+    newSettings: Partial<AppSettings>
+  ): Promise<{ success: boolean; error?: string; settings?: AppSettings }> => {
+    const res = await apiRequest<{ data?: AppSettings }>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(newSettings),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’enregistrer les paramètres.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const saved = res.data.data;
+    setSettings(saved);
+    return { success: true, settings: saved };
+  };
+
+  const fetchAuditLogs = async (params?: {
+    search?: string;
+    table?: string;
+    action?: string;
+    user_id?: string;
+    from?: string;
+    to?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search?.trim()) qs.set('search', params.search.trim());
+    if (params?.table && params.table !== 'all') qs.set('table', params.table);
+    if (params?.action && params.action !== 'all') qs.set('action', params.action);
+    if (params?.user_id && params.user_id !== 'all') qs.set('user_id', params.user_id);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+    if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+    const queryStr = qs.toString();
+    const res = await apiRequest<{ data?: AuditLogEntry[]; total?: number; tables?: string[] }>(
+      `/api/audit-logs${queryStr ? `?${queryStr}` : ''}`,
+      { method: 'GET' }
+    );
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de charger le journal d’audit.';
+      setSyncError(msg);
+      return { success: false, data: [], total: 0, tables: [], error: msg };
+    }
+    const rows = Array.isArray(res.data.data) ? res.data.data : [];
+    return {
+      success: true,
+      data: rows,
+      total: Number(res.data.total ?? rows.length),
+      tables: Array.isArray(res.data.tables) ? res.data.tables : [],
+    };
   };
 
   // Employees & Payroll (backed directly by /api/employees REST endpoints)
@@ -1578,336 +1692,296 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const runRecurringMaintenanceBilling = async (): Promise<{ count: number; error?: string }> => {
-    // CL-6: Facturation récurrente automatique
-    const today = new Date().toISOString().split('T')[0];
-    const dueContracts = contracts.filter(
-      (c) => c.statut === 'actif' && c.prochaine_facturation <= today
-    );
-
-    let count = 0;
-    const newDrafts: Invoice[] = [];
-    for (const c of dueContracts) {
-      // Advance next billing date via REST API first so contract updates persist reliably
-      const nextDate = new Date(c.prochaine_facturation);
-      if (c.periodicite === 'mensuelle') nextDate.setMonth(nextDate.getMonth() + 1);
-      else if (c.periodicite === 'trimestrielle') nextDate.setMonth(nextDate.getMonth() + 3);
-      else nextDate.setFullYear(nextDate.getFullYear() + 1);
-
-      const updateRes = await patchContractInternal(
-        c.id,
-        { prochaine_facturation: nextDate.toISOString().split('T')[0] },
-        false
-      );
-      if (!updateRes.success) {
-        if (newDrafts.length > 0) {
-          setInvoices((prev) => [...newDrafts, ...prev]);
-        }
-        return { count, error: updateRes.error };
-      }
-
-      const client = clients.find((cl) => cl.id === c.client_id);
-      const items: InvoiceItem[] = [
-        {
-          id: `ITEM-${Date.now().toString().slice(-5)}-${count}`,
-          invoice_id: '',
-          designation: `Maintenance périodique (${c.type}) - ${c.numero_contrat}`,
-          quantite: 1,
-          unite: c.periodicite === 'mensuelle' ? 'mois' : 'période',
-          prix_unitaire_ht: c.montant_ht,
-          remise_ligne: 0,
-          total_ligne_ht: c.montant_ht,
-        },
-      ];
-      const totals = calculateInvoiceTotals(items, 0, settings.default_vat_rate);
-
-      newDrafts.push({
-        id: `INV-${Date.now().toString().slice(-5)}-${count}`,
-        numero: `BROUILLON-CTR-${c.numero_contrat}`,
-        type: 'maintenance',
-        client_id: c.client_id,
-        contract_id: c.id,
-        project_id: c.project_id,
-        date_emission: today,
-        date_echeance: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-        total_ht: totals.totalHt,
-        taux_tva: totals.tauxTva,
-        montant_tva: totals.montantTva,
-        total_ttc: totals.totalTtc,
-        remise: 0,
-        statut: 'brouillon',
-        montant_paye: 0,
-        reste_a_payer: totals.totalTtc,
-        items,
-        notes: `Facturation automatique générée pour le contrat ${c.numero_contrat} (${client?.raison_sociale || ''})`,
-      });
-      count++;
+    // CL-6: Facturation récurrente exécutée et idempotente côté serveur
+    const res = await apiRequest<{
+      count?: number;
+      data?: { invoices?: Invoice[]; updatedContracts?: Contract[]; count?: number };
+    }>('/api/contracts/run-billing', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Échec de la facturation récurrente.';
+      setSyncError(msg);
+      return { count: 0, error: msg };
     }
-
-    if (newDrafts.length > 0) {
-      setInvoices((prev) => [...newDrafts, ...prev]);
-      logAction('créer', 'Invoices', 'RECURRING_BILLING', null, { invoicesCreated: count });
+    const createdInvoices = Array.isArray(res.data.data?.invoices) ? res.data.data!.invoices! : [];
+    const updatedContracts = Array.isArray(res.data.data?.updatedContracts)
+      ? res.data.data!.updatedContracts!
+      : [];
+    if (createdInvoices.length > 0) {
+      const newIds = new Set(createdInvoices.map((i) => i.id));
+      setInvoices((prev) => [...createdInvoices, ...prev.filter((i) => !newIds.has(i.id))]);
     }
-    return { count };
+    if (updatedContracts.length > 0) {
+      const contractMap = new Map(updatedContracts.map((c) => [c.id, c]));
+      setContracts((prev) => prev.map((c) => contractMap.get(c.id) || c));
+    }
+    return { count: Number(res.data.count ?? res.data.data?.count ?? createdInvoices.length) };
   };
 
-  // Invoices, Quotes, Payments
-  const createInvoice = (invData: Omit<Invoice, 'id' | 'numero' | 'statut' | 'montant_paye' | 'reste_a_payer'>) => {
-    const items = invData.items || [];
-    const totals = calculateInvoiceTotals(items, invData.remise, invData.taux_tva || settings.default_vat_rate);
-
-    const newInv: Invoice = {
-      ...invData,
-      id: `INV-${Date.now().toString().slice(-6)}`,
-      numero: 'BROUILLON', // FA-3: Numéro définitif attribué uniquement à la validation
-      statut: 'brouillon',
-      total_ht: totals.totalHt,
-      remise: totals.remise,
-      taux_tva: totals.tauxTva,
-      montant_tva: totals.montantTva,
-      total_ttc: totals.totalTtc,
-      montant_paye: 0,
-      reste_a_payer: totals.totalTtc,
-      created_at: new Date().toISOString().split('T')[0],
-    };
-    setInvoices((prev) => [newInv, ...prev]);
-    logAction('créer', 'Invoices', newInv.id, null, newInv);
-    return newInv;
+  // Invoices, Quotes, Payments (direct server-side REST + idempotency + audit logs)
+  const createInvoice = async (
+    invData: Omit<Invoice, 'id' | 'numero' | 'statut' | 'montant_paye' | 'reste_a_payer'>
+  ): Promise<{ success: boolean; error?: string; invoice?: Invoice }> => {
+    const res = await apiRequest<{ data?: Invoice }>('/api/invoices', {
+      method: 'POST',
+      body: JSON.stringify(invData),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de créer cette facture.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const created = res.data.data;
+    setInvoices((prev) => [created, ...prev.filter((i) => i.id !== created.id)]);
+    return { success: true, invoice: created };
   };
 
-  const updateDraftInvoice = (id: string, updates: Partial<Invoice>) => {
-    const target = invoices.find((inv) => inv.id === id);
-    if (!target) return { success: false, error: 'Facture introuvable' };
-
-    // Rule 1: Une facture validée ne peut être ni modifiée ni supprimée ; toute correction passe par un avoir.
-    if (target.statut !== 'brouillon' && target.statut !== 'envoyée') {
-      return {
-        success: false,
-        error: `Impossible de modifier la facture ${target.numero} : elle est verrouillée (${target.statut}). Veuillez émettre un avoir pour toute correction.`,
-      };
+  const updateDraftInvoice = async (
+    id: string,
+    updates: Partial<Invoice>
+  ): Promise<{ success: boolean; error?: string; invoice?: Invoice }> => {
+    const res = await apiRequest<{ data?: Invoice }>(`/api/invoices/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de modifier cette facture.';
+      setSyncError(msg);
+      return { success: false, error: msg };
     }
-
-    const items = updates.items || target.items || [];
-    const discount = updates.remise !== undefined ? updates.remise : target.remise;
-    const vatRate = updates.taux_tva !== undefined ? updates.taux_tva : target.taux_tva;
-    const totals = calculateInvoiceTotals(items, discount, vatRate);
-
-    setInvoices((prev) =>
-      prev.map((inv) =>
-        inv.id === id
-          ? {
-              ...inv,
-              ...updates,
-              total_ht: totals.totalHt,
-              remise: totals.remise,
-              taux_tva: totals.tauxTva,
-              montant_tva: totals.montantTva,
-              total_ttc: totals.totalTtc,
-              reste_a_payer: round2(totals.totalTtc - inv.montant_paye),
-            }
-          : inv
-      )
-    );
-    logAction('modifier', 'Invoices', id, target, updates);
-    return { success: true };
-  };
-
-  const validateInvoice = (id: string) => {
-    // FA-3 & Rule 1: Validation réservée Admin/Comptable ; attribue le numéro séquentiel définitif FA-AAAA-NNNN sans trou ; verrouillée
-    const target = invoices.find((inv) => inv.id === id);
-    if (!target) return { success: false, error: 'Facture introuvable' };
-    if (target.statut === 'validée' || target.statut === 'payée' || target.statut === 'payée partiellement') {
-      return { success: false, error: 'Cette facture est déjà validée.' };
-    }
-
-    const year = new Date().getFullYear();
-    const nextNumber = counters.invoice + 1;
-    setCounters((prev) => ({ ...prev, invoice: nextNumber }));
-    const officialNum = `FA-${year}-${String(nextNumber).padStart(4, '0')}`;
-
-    const updated: Invoice = {
-      ...target,
-      numero: officialNum,
-      statut: 'validée',
-      validee_par: currentUser.name,
-      date_validation: new Date().toISOString().split('T')[0],
-    };
-
+    const updated = res.data.data;
     setInvoices((prev) => prev.map((inv) => (inv.id === id ? updated : inv)));
-    logAction('valider', 'Invoices', id, { statut: target.statut }, { statut: 'validée', numero: officialNum });
     return { success: true, invoice: updated };
   };
 
-  const createCreditNote = (originInvoiceId: string, amount: number, motif: string) => {
-    // FA-10 & Rule 1: Avoir lié à la facture d'origine, numérotation propre AV-AAAA-NNNN
-    const origin = invoices.find((inv) => inv.id === originInvoiceId);
-    if (!origin) throw new Error('Facture d origine introuvable');
-
-    const year = new Date().getFullYear();
-    const nextNum = counters.creditNote + 1;
-    setCounters((prev) => ({ ...prev, creditNote: nextNum }));
-    const creditNum = `AV-${year}-${String(nextNum).padStart(4, '0')}`;
-
-    const creditAmount = Math.min(amount, origin.total_ttc);
-    const vatRate = Number.isFinite(origin.taux_tva) ? Number(origin.taux_tva) : Number(settings.default_vat_rate) || 20;
-    const amountHt = round2(creditAmount / (1 + vatRate / 100));
-    const tva = round2(creditAmount - amountHt);
-
-    const creditInvoice: Invoice = {
-      id: `AVOIR-${Date.now().toString().slice(-6)}`,
-      numero: creditNum,
-      type: 'avoir',
-      client_id: origin.client_id,
-      facture_origine_id: origin.id,
-      project_id: origin.project_id,
-      date_emission: new Date().toISOString().split('T')[0],
-      date_echeance: new Date().toISOString().split('T')[0],
-      total_ht: -amountHt,
-      taux_tva: origin.taux_tva,
-      montant_tva: -tva,
-      total_ttc: -creditAmount,
-      remise: 0,
-      statut: 'validée',
-      montant_paye: 0,
-      reste_a_payer: 0,
-      notes: `Avoir émis en régularisation de la facture ${origin.numero}. Motif : ${motif}`,
-      items: [
-        {
-          id: `ITEM-AV-${Date.now().toString().slice(-4)}`,
-          invoice_id: '',
-          designation: `Avoir sur facture ${origin.numero} : ${motif}`,
-          quantite: 1,
-          unite: 'forfait',
-          prix_unitaire_ht: -amountHt,
-          remise_ligne: 0,
-          total_ligne_ht: -amountHt,
-        },
-      ],
-    };
-
-    setInvoices((prev) => [creditInvoice, ...prev]);
-    logAction('créer', 'Invoices', creditInvoice.id, null, creditInvoice);
-    return creditInvoice;
-  };
-
-  const registerPayment = (paymentData: Omit<Payment, 'id' | 'statut'>) => {
-    // FA-5, FA-6, FA-7 & Rule 4:
-    // Interdire un paiement supérieur au reste dû
-    const targetInvoice = invoices.find((inv) => inv.id === paymentData.invoice_id);
-    if (!targetInvoice) return { success: false, error: 'Facture introuvable' };
-
-    const validation = validatePaymentAmount(paymentData.montant, targetInvoice.reste_a_payer);
-    if (!validation.valid) {
-      return { success: false, error: validation.error };
+  const validateInvoice = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string; invoice?: Invoice }> => {
+    const res = await apiRequest<{ data?: Invoice; counters?: typeof counters }>(
+      `/api/invoices/${encodeURIComponent(id)}/validate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({}),
+      }
+    );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de valider cette facture.';
+      setSyncError(msg);
+      return { success: false, error: msg };
     }
+    const updated = res.data.data;
+    setInvoices((prev) => prev.map((inv) => (inv.id === id ? updated : inv)));
+    if (res.data.counters) setCounters(res.data.counters);
+    return { success: true, invoice: updated };
+  };
 
-    const newPayment: Payment = {
-      ...paymentData,
-      id: `PAY-${Date.now().toString().slice(-6)}`,
-      reference: sanitizeForSheet(paymentData.reference),
-      banque: sanitizeForSheet(paymentData.banque),
-      statut: 'encaissé',
-      created_at: new Date().toISOString().split('T')[0],
-    };
-
-    const newMontantPaye = round2(targetInvoice.montant_paye + paymentData.montant);
-    const newReste = round2(Math.max(0, targetInvoice.total_ttc - newMontantPaye));
-    const newStatut: Invoice['statut'] = newReste <= 0.01 ? 'payée' : 'payée partiellement';
-
-    setPayments((prev) => [newPayment, ...prev]);
-    setInvoices((prev) =>
-      prev.map((inv) =>
-        inv.id === targetInvoice.id
-          ? {
-              ...inv,
-              montant_paye: newMontantPaye,
-              reste_a_payer: newReste,
-              statut: newStatut,
-            }
-          : inv
-      )
+  const createCreditNote = async (
+    originInvoiceId: string,
+    amount: number,
+    motif: string
+  ): Promise<{ success: boolean; error?: string; invoice?: Invoice }> => {
+    const idempotencyKey = `credit:${originInvoiceId}:${Math.round(amount * 100)}:${motif.trim().slice(0, 40)}`;
+    const res = await apiRequest<{ data?: Invoice; counters?: typeof counters }>(
+      `/api/invoices/${encodeURIComponent(originInvoiceId)}/credit-note`,
+      {
+        method: 'POST',
+        headers: { 'Idempotency-Key': idempotencyKey },
+        body: JSON.stringify({ amount, motif }),
+      }
     );
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’émettre cet avoir.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const creditInvoice = res.data.data;
+    setInvoices((prev) => [creditInvoice, ...prev.filter((i) => i.id !== creditInvoice.id)]);
+    if (res.data.counters) setCounters(res.data.counters);
+    return { success: true, invoice: creditInvoice };
+  };
 
-    logAction('paiement', 'Payments', newPayment.id, null, {
-      invoice_id: targetInvoice.id,
-      montant: paymentData.montant,
-      nouveau_statut: newStatut,
+  const registerPayment = async (
+    paymentData: Omit<Payment, 'id' | 'statut'>,
+    idempotencyKey?: string
+  ): Promise<{ success: boolean; error?: string; payment?: Payment; invoice?: Invoice }> => {
+    const key =
+      idempotencyKey ||
+      `pay:${paymentData.invoice_id}:${Math.round(Number(paymentData.montant || 0) * 100)}:${paymentData.date_paiement}:${(paymentData.reference || '').trim() || Date.now()}`;
+    const res = await apiRequest<{ data?: Payment; invoice?: Invoice }>('/api/payments', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: JSON.stringify({
+        ...paymentData,
+        reference: sanitizeForSheet(paymentData.reference),
+        banque: sanitizeForSheet(paymentData.banque),
+      }),
     });
-
-    return { success: true, payment: newPayment };
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’enregistrer ce paiement.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const newPayment = res.data.data;
+    const updatedInvoice = res.data.invoice;
+    setPayments((prev) => [newPayment, ...prev.filter((p) => p.id !== newPayment.id)]);
+    if (updatedInvoice) {
+      setInvoices((prev) =>
+        prev.map((inv) => (inv.id === updatedInvoice.id ? updatedInvoice : inv))
+      );
+    }
+    return { success: true, payment: newPayment, invoice: updatedInvoice };
   };
 
-  const createQuote = (quoteData: Omit<Quote, 'id' | 'numero' | 'statut'>) => {
-    const year = new Date().getFullYear();
-    const nextVal = counters.quote + 1;
-    setCounters((prev) => ({ ...prev, quote: nextVal }));
-    const num = `DE-${year}-${String(nextVal).padStart(4, '0')}`;
-
-    const totals = calculateInvoiceTotals(quoteData.items, 0, quoteData.taux_tva || settings.default_vat_rate);
-
-    const newQuote: Quote = {
-      ...quoteData,
-      id: `QUO-${Date.now().toString().slice(-6)}`,
-      numero: num,
-      statut: 'envoyé',
-      total_ht: totals.totalHt,
-      montant_tva: totals.montantTva,
-      total_ttc: totals.totalTtc,
-    };
-
-    setQuotes((prev) => [newQuote, ...prev]);
-    logAction('créer', 'Quotes', newQuote.id, null, newQuote);
-    return newQuote;
-  };
-
-  const convertQuoteToInvoice = (quoteId: string) => {
-    // FA-9: Devis -> conversion en facture en un clic
-    const quote = quotes.find((q) => q.id === quoteId);
-    if (!quote) throw new Error('Devis introuvable');
-
-    const inv = createInvoice({
-      type: 'vente',
-      client_id: quote.client_id,
-      project_id: quote.project_id,
-      date_emission: new Date().toISOString().split('T')[0],
-      date_echeance: new Date(Date.now() + 30 * 86400000).toISOString().split('T')[0],
-      total_ht: quote.total_ht,
-      taux_tva: quote.taux_tva,
-      montant_tva: quote.montant_tva,
-      total_ttc: quote.total_ttc,
-      remise: 0,
-      items: quote.items,
-      notes: `Facture issue de la conversion du devis ${quote.numero}.`,
+  const createQuote = async (
+    quoteData: Omit<Quote, 'id' | 'numero' | 'statut'>
+  ): Promise<{ success: boolean; error?: string; quote?: Quote }> => {
+    const res = await apiRequest<{ data?: Quote; counters?: typeof counters }>('/api/quotes', {
+      method: 'POST',
+      body: JSON.stringify(quoteData),
     });
-
-    setQuotes((prev) =>
-      prev.map((q) => (q.id === quoteId ? { ...q, statut: 'converti', converted_invoice_id: inv.id } : q))
-    );
-
-    logAction('modifier', 'Quotes', quoteId, { statut: quote.statut }, { statut: 'converti', invoice_id: inv.id });
-    return inv;
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de créer ce devis.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const created = res.data.data;
+    setQuotes((prev) => [created, ...prev.filter((q) => q.id !== created.id)]);
+    if (res.data.counters) setCounters(res.data.counters);
+    return { success: true, quote: created };
   };
 
-  // Expenses
-  const addExpense = (expData: Omit<Expense, 'id'>) => {
-    const newExp: Expense = {
-      ...expData,
-      id: `EXP-${Date.now().toString().slice(-6)}`,
-      libelle: sanitizeForSheet(expData.libelle),
-      fournisseur: sanitizeForSheet(expData.fournisseur),
-      created_at: new Date().toISOString().split('T')[0],
+  const convertQuoteToInvoice = async (
+    quoteId: string
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    invoice?: Invoice;
+    quote?: Quote;
+    alreadyConverted?: boolean;
+  }> => {
+    const res = await apiRequest<{
+      quote?: Quote;
+      invoice?: Invoice;
+      alreadyConverted?: boolean;
+    }>(`/api/quotes/${encodeURIComponent(quoteId)}/accept`, {
+      method: 'POST',
+      headers: { 'Idempotency-Key': `quote-accept:${quoteId}` },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok || !res.data.success || !res.data.invoice) {
+      const msg = res.data.error || 'Impossible de convertir ce devis en facture.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const inv = res.data.invoice;
+    const updatedQuote = res.data.quote;
+    setInvoices((prev) => [inv, ...prev.filter((i) => i.id !== inv.id)]);
+    if (updatedQuote) {
+      setQuotes((prev) => prev.map((q) => (q.id === quoteId ? updatedQuote : q)));
+    }
+    return {
+      success: true,
+      invoice: inv,
+      quote: updatedQuote,
+      alreadyConverted: Boolean(res.data.alreadyConverted),
     };
-    setExpenses((prev) => [newExp, ...prev]);
-    logAction('créer', 'Expenses', newExp.id, null, newExp);
-    return newExp;
   };
 
-  const validateExpense = (id: string) => {
-    const target = expenses.find((e) => e.id === id);
-    if (!target) return;
-    setExpenses((prev) =>
-      prev.map((e) => (e.id === id ? { ...e, statut: 'validée', valide_par: currentUser.name } : e))
+  // Reminders & Dashboard KPIs (server-computed from DB)
+  const fetchReminders = async (params?: { eligible?: boolean; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.eligible) qs.set('eligible', 'true');
+    if (typeof params?.limit === 'number') qs.set('limit', String(params.limit));
+    if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+    const queryStr = qs.toString();
+    const res = await apiRequest<{
+      data?: any[];
+      history?: any[];
+      total?: number;
+    }>(`/api/reminders${queryStr ? `?${queryStr}` : ''}`, { method: 'GET' });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de charger les relances.';
+      setSyncError(msg);
+      return { success: false, data: [], history: [], total: 0, error: msg };
+    }
+    return {
+      success: true,
+      data: Array.isArray(res.data.data) ? res.data.data : [],
+      history: Array.isArray(res.data.history) ? res.data.history : [],
+      total: Number(res.data.total ?? (Array.isArray(res.data.data) ? res.data.data.length : 0)),
+    };
+  };
+
+  const logPaymentReminder = async (
+    payload: { invoice_id: string; type: 'email' | 'whatsapp'; destinataire?: string; message?: string },
+    idempotencyKey?: string
+  ) => {
+    const today = new Date().toISOString().split('T')[0];
+    const key = idempotencyKey || `reminder:${payload.invoice_id}:${today}:${payload.type}`;
+    const res = await apiRequest<{ data?: any }>('/api/reminders', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible d’enregistrer cette relance.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    return { success: true, reminder: res.data.data };
+  };
+
+  const fetchDashboardKpis = async (period: 'mois' | 'trimestre' | 'annee') => {
+    const res = await apiRequest<{ data?: any }>(
+      `/api/dashboard/kpis?period=${encodeURIComponent(period)}`,
+      { method: 'GET' }
     );
-    logAction('valider', 'Expenses', id, { statut: target.statut }, { statut: 'validée' });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de charger les indicateurs KPI.';
+      return { success: false, error: msg };
+    }
+    return { success: true, data: res.data.data };
+  };
+
+  // Expenses (direct server-side REST + audit logs)
+  const addExpense = async (
+    expData: Omit<Expense, 'id'>
+  ): Promise<{ success: boolean; error?: string; expense?: Expense }> => {
+    const res = await apiRequest<{ data?: Expense }>('/api/expenses', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...expData,
+        libelle: sanitizeForSheet(expData.libelle),
+        fournisseur: sanitizeForSheet(expData.fournisseur),
+      }),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’ajouter cette dépense.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const created = res.data.data;
+    setExpenses((prev) => [created, ...prev.filter((e) => e.id !== created.id)]);
+    return { success: true, expense: created };
+  };
+
+  const validateExpense = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string; expense?: Expense }> => {
+    const res = await apiRequest<{ data?: Expense }>(`/api/expenses/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ statut: 'validée' }),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de valider cette dépense.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updated = res.data.data;
+    setExpenses((prev) => prev.map((e) => (e.id === id ? updated : e)));
+    return { success: true, expense: updated };
   };
 
   // Daily Reports, Group Attendance & Site Visits (direct REST persistence)
@@ -2045,7 +2119,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const validateDailyReport = async (reportId: string, comment?: string) => {
-    const res = await apiRequest<{ data?: DailyReport }>(
+    const res = await apiRequest<{ data?: DailyReport; expenses?: Expense[] }>(
       `/api/daily-reports/${encodeURIComponent(reportId)}`,
       {
         method: 'PUT',
@@ -2062,6 +2136,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const updated = res.data.data;
     setDailyReports((prev) => prev.map((r) => (r.id === reportId ? updated : r)));
+    if (Array.isArray(res.data.expenses) && res.data.expenses.length > 0) {
+      const newExps = res.data.expenses;
+      const newIds = new Set(newExps.map((e) => e.id));
+      setExpenses((prev) => [...newExps, ...prev.filter((e) => !newIds.has(e.id))]);
+    }
     return { success: true };
   };
 
@@ -2228,6 +2307,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         settings,
         updateSettings,
         auditLogs,
+        fetchAuditLogs,
         logAction,
         employees,
         employeeHistory,
@@ -2271,6 +2351,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         registerPayment,
         createQuote,
         convertQuoteToInvoice,
+        fetchReminders,
+        logPaymentReminder,
+        fetchDashboardKpis,
         expenses,
         expenseCategories,
         addExpense,

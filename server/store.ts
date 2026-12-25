@@ -19,6 +19,7 @@ import {
   ExpenseCategory,
   Invoice,
   Payment,
+  PaymentReminder,
   Payroll,
   PermissionKey,
   Project,
@@ -86,6 +87,8 @@ export interface PersistedDatabase extends ErpBusinessState {
   users: StoredUser[];
   roles: Role[];
   accessRequests: AccessRequest[];
+  paymentReminders?: PaymentReminder[];
+  idempotencyKeys?: Record<string, { scope: string; response: Record<string, unknown>; createdAt: string }>;
   adminBootstrapped: boolean;
 }
 
@@ -127,6 +130,8 @@ export function createSeedDatabase(adminPasswordHash?: string): PersistedDatabas
     users,
     roles: deepClone(initialRoles),
     accessRequests: [],
+    paymentReminders: [],
+    idempotencyKeys: {},
     adminBootstrapped: Boolean(adminPasswordHash),
     settings: deepClone(initialSettings),
     auditLogs: deepClone(initialAuditLogs),
@@ -176,6 +181,11 @@ export function loadDatabaseFromDisk(
         users: Array.isArray(parsed.users) && parsed.users.length > 0 ? parsed.users : seed.users,
         roles: Array.isArray(parsed.roles) && parsed.roles.length > 0 ? parsed.roles : seed.roles,
         accessRequests: Array.isArray(parsed.accessRequests) ? parsed.accessRequests : [],
+        paymentReminders: Array.isArray(parsed.paymentReminders) ? parsed.paymentReminders : [],
+        idempotencyKeys:
+          parsed.idempotencyKeys && typeof parsed.idempotencyKeys === 'object' && !Array.isArray(parsed.idempotencyKeys)
+            ? parsed.idempotencyKeys
+            : {},
         adminBootstrapped: Boolean(parsed.adminBootstrapped || adminPasswordHash),
       };
       // If ADMIN_PASSWORD env var is newly supplied, ensure primary super_admin can use it

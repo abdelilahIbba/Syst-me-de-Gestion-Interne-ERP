@@ -325,6 +325,8 @@ export const auditLogs = pgTable(
   (table) => [
     index('idx_audit_logs_table_name').on(table.tableName),
     index('idx_audit_logs_user_id').on(table.userId),
+    index('idx_audit_logs_action').on(table.action),
+    index('idx_audit_logs_horodatage').on(table.horodatage),
   ]
 );
 
@@ -351,3 +353,33 @@ export const accessRequests = pgTable('access_requests', {
   payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
   updatedAt: timestamp('updated_at').defaultNow(),
 });
+
+export const paymentReminders = pgTable(
+  'payment_reminders',
+  {
+    id: text('id').primaryKey(),
+    invoiceId: text('invoice_id').notNull(),
+    clientId: text('client_id').notNull(),
+    dateEnvoi: text('date_envoi').notNull(),
+    type: text('type').notNull(),
+    statut: text('statut').notNull().default('envoyé'),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  (table) => [
+    index('idx_payment_reminders_invoice_id').on(table.invoiceId),
+    index('idx_payment_reminders_client_id').on(table.clientId),
+    index('idx_payment_reminders_statut').on(table.statut),
+  ]
+);
+
+export const idempotencyKeys = pgTable(
+  'idempotency_keys',
+  {
+    key: text('key').primaryKey(),
+    scope: text('scope').notNull(),
+    responseJson: jsonb('response_json').$type<Record<string, unknown>>().notNull(),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  (table) => [index('idx_idempotency_keys_scope').on(table.scope)]
+);

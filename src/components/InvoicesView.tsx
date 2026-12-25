@@ -46,6 +46,8 @@ export const InvoicesView: React.FC = () => {
   const [isCreditNoteModalOpen, setIsCreditNoteModalOpen] = useState(false);
   const [creditMotif, setCreditMotif] = useState('');
   const [creditAmount, setCreditAmount] = useState<number>(0);
+  const [creditError, setCreditError] = useState<string | null>(null);
+  const [editorError, setEditorError] = useState<string | null>(null);
 
   // Payment form state
   const [paymentForm, setPaymentForm] = useState({
@@ -203,9 +205,10 @@ export const InvoicesView: React.FC = () => {
     setEditorData({ ...editorData, items: newItems });
   };
 
-  const handleSaveInvoice = (e: React.FormEvent) => {
+  const handleSaveInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editorData.client_id || editorData.items.length === 0) return;
+    setEditorError(null);
 
     const totals = calculateInvoiceTotals(editorData.items, editorData.remise, editorData.taux_tva);
     const payload = {
@@ -215,16 +218,21 @@ export const InvoicesView: React.FC = () => {
       total_ttc: totals.totalTtc,
     };
 
-    if (editorData.id) {
-      updateDraftInvoice(editorData.id, payload);
-    } else {
-      createInvoice(payload);
+    const res = editorData.id
+      ? await updateDraftInvoice(editorData.id, payload)
+      : await createInvoice(payload);
+    if (!res.success) {
+      setEditorError(res.error || t('invoices.extrasError'));
+      return;
+    }
+    if (res.invoice) {
+      setSelectedInvoice(res.invoice);
     }
     setIsEditorOpen(false);
   };
 
-  const handleValidate = (inv: Invoice) => {
-    const result = validateInvoice(inv.id);
+  const handleValidate = async (inv: Invoice) => {
+    const result = await validateInvoice(inv.id);
     if (!result.success) {
       setExtrasNotice({ type: 'error', text: result.error || t('invoices.extrasError') });
       setTimeout(() => setExtrasNotice(null), 4500);
@@ -246,11 +254,12 @@ export const InvoicesView: React.FC = () => {
     setIsPaymentModalOpen(true);
   };
 
-  const handleSubmitPayment = (e: React.FormEvent) => {
+  const handleSubmitPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedInvoice) return;
+    setPaymentError(null);
 
-    const result = registerPayment({
+    const result = await registerPayment({
       invoice_id: selectedInvoice.id,
       client_id: selectedInvoice.client_id,
       montant: Number(paymentForm.montant),
@@ -267,21 +276,28 @@ export const InvoicesView: React.FC = () => {
     }
 
     setIsPaymentModalOpen(false);
-    const updated = invoices.find((i) => i.id === selectedInvoice.id);
-    if (updated) setSelectedInvoice(updated);
+    if (result.invoice) {
+      setSelectedInvoice(result.invoice);
+    }
   };
 
   const handleOpenCreditNote = (inv: Invoice) => {
     setSelectedInvoice(inv);
     setCreditAmount(inv.total_ttc);
     setCreditMotif(t('invoices.creditReasonPlaceholder'));
+    setCreditError(null);
     setIsCreditNoteModalOpen(true);
   };
 
-  const handleSubmitCreditNote = (e: React.FormEvent) => {
+  const handleSubmitCreditNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedInvoice) return;
-    createCreditNote(selectedInvoice.id, creditAmount, creditMotif);
+    setCreditError(null);
+    const res = await createCreditNote(selectedInvoice.id, creditAmount, creditMotif);
+    if (!res.success) {
+      setCreditError(res.error || 'Impossible d’émettre cet avoir.');
+      return;
+    }
     setIsCreditNoteModalOpen(false);
   };
 
@@ -916,6 +932,12 @@ export const InvoicesView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSubmitCreditNote} className="space-y-3.5 text-xs">
+              {creditError && (
+                <div className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] text-xs rounded-[14px] flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{creditError}</span>
+                </div>
+              )}
               <div className="p-3 bg-[#FEF3D6] border border-[#F2D388] rounded-[14px] text-[#8F5600] font-medium">
                 {t('invoices.creditRuleNote')}
               </div>
@@ -983,6 +1005,12 @@ export const InvoicesView: React.FC = () => {
             </div>
 
             <form onSubmit={handleSaveInvoice} className="space-y-4 text-xs">
+              {editorError && (
+                <div className="p-3 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] text-xs rounded-[14px] flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{editorError}</span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[#273B63] mb-1 font-semibold">{t('projects.field.client')}</label>

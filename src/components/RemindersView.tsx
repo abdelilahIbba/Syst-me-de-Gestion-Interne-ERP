@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../context/I18nContext';
 import { formatDH } from '../utils/calculations';
@@ -17,35 +17,88 @@ import {
 } from 'lucide-react';
 
 export const RemindersView: React.FC = () => {
-  const { invoices, clients, settings } = useApp();
+  const { invoices, clients, settings, fetchReminders, logPaymentReminder } = useApp();
   const { t } = useI18n();
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   const [reminderType, setReminderType] = useState<'whatsapp' | 'email'>('whatsapp');
+  const [serverOverdue, setServerOverdue] = useState<
+    Array<{
+      invoice_id: string;
+      numero: string;
+      client_id: string;
+      client_name: string;
+      client_email: string;
+      client_phone: string;
+      contact_nom: string;
+      date_emission: string;
+      date_echeance: string;
+      total_ttc: number;
+      reste_a_payer: number;
+      days_overdue: number;
+      eligible_for_reminder: boolean;
+      reminders_sent_count: number;
+      last_reminder_date: string | null;
+    }>
+  >([]);
   const [reminderHistory, setReminderHistory] = useState<
     Array<{ id: string; date: string; invoice: string; client: string; type: string }>
   >([]);
+  const [loading, setLoading] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const loadReminders = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetchReminders();
+      if (!res.success) {
+        setErrorMsg(res.error || 'Impossible de charger les relances.');
+        return;
+      }
+      setServerOverdue(res.data);
+      const invById = new Map(invoices.map((i) => [i.id, i]));
+      const clientById = new Map(clients.map((c) => [c.id, c]));
+      setReminderHistory(
+        res.history.map((h) => ({
+          id: h.id,
+          date: (h.date_envoi || '').replace('T', ' ').slice(0, 16),
+          invoice: invById.get(h.invoice_id)?.numero || h.invoice_id,
+          client: clientById.get(h.client_id)?.raison_sociale || h.client_id,
+          type: h.type,
+        }))
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchReminders, invoices, clients]);
 
-  // Filter overdue unpaid invoices (FA-8)
-  const overdueInvoices = invoices
-    .filter(
-      (inv) =>
-        ['validée', 'payée partiellement'].includes(inv.statut) &&
-        inv.reste_a_payer > 0 &&
-        new Date(inv.date_echeance) < today
-    )
-    .map((inv) => {
-      const echeance = new Date(inv.date_echeance);
-      const diffDays = Math.ceil((today.getTime() - echeance.getTime()) / (1000 * 60 * 60 * 24));
-      const client = clients.find((c) => c.id === inv.client_id);
+  useEffect(() => {
+    loadReminders();
+  }, [loadReminders]);
+
+  const overdueInvoices = serverOverdue
+    .map((item) => {
+      const fullInv = invoices.find((i) => i.id === item.invoice_id);
+      const client = clients.find((c) => c.id === item.client_id);
       return {
-        ...inv,
-        daysOverdue: diffDays,
-        client,
+        id: item.invoice_id,
+        numero: item.numero,
+        client_id: item.client_id,
+        date_emission: item.date_emission || fullInv?.date_emission || item.date_echeance,
+        date_echeance: item.date_echeance,
+        reste_a_payer: item.reste_a_payer,
+        daysOverdue: item.days_overdue,
+        remindersCount: item.reminders_sent_count,
+        client: client || {
+          raison_sociale: item.client_name,
+          contact_nom: item.contact_nom || item.client_name,
+          telephone: item.client_phone || '',
+          email: item.client_email || '',
+        },
       };
     })
     .sort((a, b) => b.daysOverdue - a.daysOverdue);
@@ -85,18 +138,33 @@ export const RemindersView: React.FC = () => {
     setTimeout(() => setCopiedId(null), 3000);
   };
 
-  const handleLogReminder = () => {
+  const handleLogReminder = async () => {
     if (!selectedInv) return;
-    setReminderHistory([
-      {
-        id: `REM-${Date.now().toString().slice(-4)}`,
-        date: new Date().toISOString().replace('T', ' ').slice(0, 16),
-        invoice: selectedInv.numero,
-        client: selectedInv.client?.raison_sociale || '',
+    setSubmitting(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const message = generateMessage(selectedInv, reminderType);
+      const destinataire =
+        reminderType === 'email'
+          ? selectedInv.client.email || selectedInv.client.raison_sociale
+          : selectedInv.client.telephone || selectedInv.client.raison_sociale;
+      const res = await logPaymentReminder({
+        invoice_id: selectedInv.id,
         type: reminderType,
-      },
-      ...reminderHistory,
-    ]);
+        destinataire,
+        message,
+      });
+      if (!res.success) {
+        setErrorMsg(res.error || 'Impossible d’enregistrer cette relance.');
+        return;
+      }
+      setSuccessMsg(t('reminders.sent'));
+      setTimeout(() => setSuccessMsg(null), 3500);
+      await loadReminders();
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -109,7 +177,20 @@ export const RemindersView: React.FC = () => {
         </div>
       </div>
 
-      {overdueInvoices.length === 0 ? (
+      {errorMsg && (
+        <div className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[16px] text-xs font-medium">
+          {errorMsg}
+        </div>
+      )}
+      {successMsg && (
+        <div className="p-3.5 bg-[#DCF4E8] border border-[#A7DFC3] text-[#0E6245] rounded-[16px] text-xs font-medium">
+          {successMsg}
+        </div>
+      )}
+
+      {loading && overdueInvoices.length === 0 ? (
+        <div className="ios-card p-12 text-center text-xs text-[#546A8E]">...</div>
+      ) : overdueInvoices.length === 0 ? (
         <div className="ios-card p-12 text-center">
           <Clock className="w-10 h-10 text-[#0E6245] mx-auto mb-2" />
           <h3 className="text-sm font-bold text-[#0D1B38]">{t('reminders.noneTitle')}</h3>
@@ -238,7 +319,8 @@ export const RemindersView: React.FC = () => {
 
                     <button
                       onClick={handleLogReminder}
-                      className="ios-btn-primary flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs min-h-[38px] whitespace-nowrap shrink-0 flex-1 sm:flex-none"
+                      disabled={submitting}
+                      className="ios-btn-primary flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs min-h-[38px] whitespace-nowrap shrink-0 flex-1 sm:flex-none disabled:opacity-50"
                     >
                       <Send className="w-3.5 h-3.5" />
                       <span>{t('reminders.logBtn')}</span>

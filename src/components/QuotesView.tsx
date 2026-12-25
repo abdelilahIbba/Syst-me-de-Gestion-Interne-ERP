@@ -22,6 +22,8 @@ export const QuotesView: React.FC<{ onNavigateToInvoices: () => void }> = ({ onN
 
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
   const [convertedQuoteNum, setConvertedQuoteNum] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const [formData, setFormData] = useState({
     client_id: clients[0]?.id || '',
@@ -96,20 +98,35 @@ export const QuotesView: React.FC<{ onNavigateToInvoices: () => void }> = ({ onN
     setFormData({ ...formData, items: newItems });
   };
 
-  const handleCreate = (e: React.FormEvent) => {
+  const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.client_id || formData.items.length === 0) return;
-    createQuote({
-      ...formData,
-      total_ht: totals.totalHt,
-      montant_tva: totals.montantTva,
-      total_ttc: totals.totalTtc,
-    });
-    setIsNewModalOpen(false);
+    if (!formData.client_id || formData.items.length === 0 || submitting) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await createQuote({
+        ...formData,
+        total_ht: totals.totalHt,
+        montant_tva: totals.montantTva,
+        total_ttc: totals.totalTtc,
+      });
+      if (!res.success) {
+        setErrorMsg(res.error || 'Impossible de créer ce devis.');
+        return;
+      }
+      setIsNewModalOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleConvert = (quote: Quote) => {
-    convertQuoteToInvoice(quote.id);
+  const handleConvert = async (quote: Quote) => {
+    setErrorMsg(null);
+    const res = await convertQuoteToInvoice(quote.id);
+    if (!res.success) {
+      setErrorMsg(res.error || 'Impossible de convertir ce devis en facture.');
+      return;
+    }
     setConvertedQuoteNum(quote.numero);
     setTimeout(() => setConvertedQuoteNum(null), 5000);
   };
@@ -133,6 +150,12 @@ export const QuotesView: React.FC<{ onNavigateToInvoices: () => void }> = ({ onN
           <span>{t('quotes.newBtn')}</span>
         </button>
       </div>
+
+      {errorMsg && (
+        <div className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[18px] text-xs font-medium">
+          {errorMsg}
+        </div>
+      )}
 
       {convertedQuoteNum && (
         <div className="p-3.5 bg-[#DCF4E8]/90 backdrop-blur-md border border-[#A7DFC3] text-[#0E6245] rounded-[18px] text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">

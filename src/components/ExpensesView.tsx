@@ -24,10 +24,12 @@ export const ExpensesView: React.FC = () => {
   const [filterSource, setFilterSource] = useState<string>('all');
   const [filterCategory, setFilterCategory] = useState<string>('all');
   const [isNewModalOpen, setIsNewModalOpen] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   const [formData, setFormData] = useState({
     date: new Date().toISOString().split('T')[0],
-    categorie_id: expenseCategories[1]?.id || '',
+    categorie_id: expenseCategories[1]?.id || expenseCategories[0]?.id || '',
     libelle: '',
     fournisseur: '',
     montant_ht: 2500,
@@ -76,15 +78,32 @@ export const ExpensesView: React.FC = () => {
     };
   }).filter((c) => c.total > 0).sort((a, b) => b.total - a.total);
 
-  const handleCreateExpense = (e: React.FormEvent) => {
+  const handleCreateExpense = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.libelle || !formData.categorie_id) return;
+    if (!formData.libelle || !formData.categorie_id || submitting) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await addExpense({
+        ...formData,
+        montant_ttc: round2(formData.montant_ht + formData.tva),
+      });
+      if (!res.success) {
+        setErrorMsg(res.error || 'Impossible d’enregistrer cette dépense.');
+        return;
+      }
+      setIsNewModalOpen(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
-    addExpense({
-      ...formData,
-      montant_ttc: round2(formData.montant_ht + formData.tva),
-    });
-    setIsNewModalOpen(false);
+  const handleValidateExpense = async (id: string) => {
+    setErrorMsg(null);
+    const res = await validateExpense(id);
+    if (!res.success) {
+      setErrorMsg(res.error || 'Impossible de valider cette dépense.');
+    }
   };
 
   return (
@@ -106,6 +125,12 @@ export const ExpensesView: React.FC = () => {
           <span>{t('expenses.newBtn')}</span>
         </button>
       </div>
+
+      {errorMsg && (
+        <div className="p-3.5 bg-[#FCE8EC] border border-[#F3BCC8] text-[#9F1239] rounded-[18px] text-xs font-medium">
+          {errorMsg}
+        </div>
+      )}
 
       {/* Category Breakdown Progress Bar (CH-5) */}
       <div className="ios-card p-4 sm:p-5 space-y-4">
@@ -218,7 +243,7 @@ export const ExpensesView: React.FC = () => {
                 {exp.statut === 'en attente' && canValidateExpense && (
                   <div className="flex justify-end">
                     <button
-                      onClick={() => validateExpense(exp.id)}
+                      onClick={() => handleValidateExpense(exp.id)}
                       className="ios-btn-primary px-3 py-1.5 text-[11px] min-h-[34px] whitespace-nowrap"
                     >
                       {t('expenses.validateBtn')}
@@ -297,7 +322,7 @@ export const ExpensesView: React.FC = () => {
                     <td className="py-3 px-4 text-end">
                       {exp.statut === 'en attente' && canValidateExpense && (
                         <button
-                          onClick={() => validateExpense(exp.id)}
+                          onClick={() => handleValidateExpense(exp.id)}
                           className="ios-btn-primary px-3 py-1.5 text-[11px] min-h-[32px] whitespace-nowrap"
                         >
                           {t('expenses.validateBtn')}

@@ -132,6 +132,15 @@ export interface Payroll {
   statut: PayrollStatus;
   date_paiement?: string;
   expense_id?: string;
+  attendance_summary?: {
+    month: string;
+    present_days: number;
+    remote_days: number;
+    late_days: number;
+    excused_days: number;
+    unexcused_absent_days: number;
+    absence_deduction: number;
+  };
   created_at?: string;
 }
 
@@ -236,6 +245,7 @@ export interface Invoice {
   facture_origine_id?: string;
   notes?: string;
   items?: InvoiceItem[];
+  idempotency_key?: string;
   created_at?: string;
 }
 
@@ -270,6 +280,7 @@ export interface Payment {
   justificatif_url?: string;
   enregistre_par: string;
   statut: 'encaissé' | 'en attente' | 'rejeté';
+  idempotency_key?: string;
   created_at?: string;
 }
 
@@ -298,6 +309,8 @@ export interface Expense {
   source: ExpenseSource;
   payroll_id?: string;
   visit_expense_id?: string;
+  project_id?: string;
+  daily_report_id?: string;
   justificatif_url?: string;
   statut: ExpenseStatus;
   valide_par?: string;
@@ -331,6 +344,15 @@ export interface DailyReport {
   commentaire_manager?: string;
   valide_par?: string;
   tasks?: ReportTask[];
+  receipts?: Array<{
+    id: string;
+    type: VisitExpenseType;
+    montant: number;
+    description?: string;
+    project_id?: string;
+    justificatif_url?: string;
+    expense_id?: string;
+  }>;
 }
 
 export type AttendanceStatus = 'present' | 'remote' | 'late' | 'absent' | 'excused';
@@ -431,6 +453,7 @@ export interface PaymentReminder {
   destinataire: string;
   message: string;
   statut: 'envoyé' | 'lu' | 'en attente';
+  idempotency_key?: string;
 }
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
