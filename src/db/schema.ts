@@ -26,23 +26,30 @@ export const roles = pgTable('roles', {
   updatedAt: timestamp('updated_at').defaultNow(),
 });
 
-export const users = pgTable('users', {
-  id: text('id').primaryKey(),
-  firebaseUid: text('firebase_uid').unique(),
-  employeeId: text('employee_id').notNull().default(''),
-  email: text('email').notNull().unique(),
-  name: text('name').notNull(),
-  passwordHash: text('password_hash'),
-  role: text('role').notNull().default('employe'),
-  roleId: text('role_id'),
-  active: boolean('active').notNull().default(true),
-  failedAttempts: integer('failed_attempts').notNull().default(0),
-  lockedUntil: text('locked_until'),
-  mustChangePassword: boolean('must_change_password').notNull().default(false),
-  lastLogin: text('last_login'),
-  createdAt: text('created_at'),
-  updatedAt: timestamp('updated_at').defaultNow(),
-});
+export const users = pgTable(
+  'users',
+  {
+    id: text('id').primaryKey(),
+    firebaseUid: text('firebase_uid').unique(),
+    employeeId: text('employee_id').notNull().default(''),
+    email: text('email').notNull().unique(),
+    name: text('name').notNull(),
+    passwordHash: text('password_hash'),
+    role: text('role').notNull().default('employe'),
+    roleId: text('role_id'),
+    active: boolean('active').notNull().default(true),
+    failedAttempts: integer('failed_attempts').notNull().default(0),
+    lockedUntil: text('locked_until'),
+    mustChangePassword: boolean('must_change_password').notNull().default(false),
+    lastLogin: text('last_login'),
+    createdAt: text('created_at'),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  (table) => [
+    index('idx_users_employee_id').on(table.employeeId),
+    index('idx_users_role_id').on(table.roleId),
+  ]
+);
 
 export const settings = pgTable('settings', {
   id: integer('id').primaryKey(),
@@ -92,7 +99,7 @@ export const employeeHistory = pgTable(
     payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
     updatedAt: timestamp('updated_at').defaultNow(),
   },
-  (table) => [index('idx_employee_history_employee_id').on(table.employeeId)]
+  (table) => [index('idx_employee_history_emp_date').on(table.employeeId, table.date)]
 );
 
 export const payrolls = pgTable(
@@ -108,7 +115,6 @@ export const payrolls = pgTable(
   },
   (table) => [
     index('idx_payrolls_employee_id').on(table.employeeId),
-    index('idx_payrolls_mois').on(table.mois),
     index('idx_payrolls_statut').on(table.statut),
     index('idx_payrolls_mois_statut').on(table.mois, table.statut),
   ]
@@ -165,6 +171,7 @@ export const contracts = pgTable(
   },
   (table) => [
     index('idx_contracts_client_id').on(table.clientId),
+    index('idx_contracts_project_id').on(table.projectId),
     index('idx_contracts_statut').on(table.statut),
   ]
 );
@@ -268,7 +275,6 @@ export const dailyReports = pgTable(
     updatedAt: timestamp('updated_at').defaultNow(),
   },
   (table) => [
-    index('idx_daily_reports_employee_id').on(table.employeeId),
     index('idx_daily_reports_date').on(table.date),
     index('idx_daily_reports_statut').on(table.statut),
     index('idx_daily_reports_emp_date').on(table.employeeId, table.date),
@@ -286,7 +292,6 @@ export const attendanceRecords = pgTable(
     updatedAt: timestamp('updated_at').defaultNow(),
   },
   (table) => [
-    index('idx_attendance_employee_id').on(table.employeeId),
     index('idx_attendance_date').on(table.date),
     index('idx_attendance_status').on(table.status),
     index('idx_attendance_emp_date').on(table.employeeId, table.date),
@@ -327,6 +332,7 @@ export const auditLogs = pgTable(
     index('idx_audit_logs_user_id').on(table.userId),
     index('idx_audit_logs_action').on(table.action),
     index('idx_audit_logs_horodatage').on(table.horodatage),
+    index('idx_audit_logs_table_horodatage').on(table.tableName, table.horodatage),
   ]
 );
 

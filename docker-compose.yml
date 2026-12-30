@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: devnapp-erp-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: devnapp_erp
+      POSTGRES_USER: devnapp
+      POSTGRES_PASSWORD: devnapp_local_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U devnapp -d devnapp_erp"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: devnapp-erp-app
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8085:8080"
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      SQL_HOST: db
+      SQL_USER: devnapp
+      SQL_PASSWORD: devnapp_local_password
+      SQL_DB_NAME: devnapp_erp
+      SQL_ADMIN_USER: devnapp
+      SQL_ADMIN_PASSWORD: devnapp_local_password
+      SESSION_SECRET: devnapp_local_docker_session_secret_change_in_prod
+      ALLOWED_ORIGINS: http://localhost:8085,http://127.0.0.1:8085
+      UPLOADS_DIR: /app/data/uploads
+    volumes:
+      - uploads_data:/app/data/uploads
+    command: ["sh", "-c", "bunx drizzle-kit push --config=src/db/drizzle.config.ts --force && npm start"]
+
+volumes:
+  pgdata:
+  uploads_data:
