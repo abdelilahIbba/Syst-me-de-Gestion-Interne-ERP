@@ -61,6 +61,14 @@ export interface ErpCounters {
   contract: number;
 }
 
+export interface PersistedSession {
+  tokenHash: string;
+  userId: string;
+  role: string;
+  expiresAt: number;
+  createdAt: string;
+}
+
 export interface ErpBusinessState {
   settings: AppSettings;
   auditLogs: AuditLogEntry[];
@@ -89,6 +97,7 @@ export interface PersistedDatabase extends ErpBusinessState {
   accessRequests: AccessRequest[];
   paymentReminders?: PaymentReminder[];
   idempotencyKeys?: Record<string, { scope: string; response: Record<string, unknown>; createdAt: string }>;
+  sessions?: PersistedSession[];
   adminBootstrapped: boolean;
 }
 
@@ -186,6 +195,7 @@ export function loadDatabaseFromDisk(
           parsed.idempotencyKeys && typeof parsed.idempotencyKeys === 'object' && !Array.isArray(parsed.idempotencyKeys)
             ? parsed.idempotencyKeys
             : {},
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
         adminBootstrapped: Boolean(parsed.adminBootstrapped || adminPasswordHash),
       };
       // If ADMIN_PASSWORD env var is newly supplied, ensure primary super_admin can use it

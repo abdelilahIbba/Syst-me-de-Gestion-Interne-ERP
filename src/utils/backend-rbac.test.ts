@@ -245,7 +245,7 @@ test('RBAC blocks Employee with 403 and permits Cashier workflows with 200', asy
       'Content-Type': 'application/json',
       Authorization: `Bearer ${cashierToken}`,
     },
-    body: JSON.stringify({ invoiceId: 'FA-2026-0001', extraId: 'EXTRA-01', motif: 'Ajustement caisse' }),
+    body: JSON.stringify({ invoiceId: 'FA-2026-0003', extraId: 'ITEM-003', motif: 'Ajustement caisse' }),
   });
   assert.equal(cashierExtras.status, 200);
 

@@ -9,7 +9,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createExpressApp, resetServerState, setPersistOverrideForTests } from '../../server.ts';
+import { createExpressApp, reloadServerStateFromDisk, resetServerState, setPersistOverrideForTests } from '../../server.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import {
   evaluateAccountLock,
@@ -1245,4 +1245,33 @@ test('Self password change via PUT /api/users/:id does not clear failed_attempts
   ).json();
   const updatedUser = afterUsers.data.find((u: { id: string; failed_attempts?: number }) => u.id === lockUserId);
   assert.equal(updatedUser.failed_attempts, 2, 'Self password change must not reset failed_attempts');
+});
+
+test('Sessions persist across server reload from disk and are revoked on logout', async () => {
+  // Verify token works before reload
+  const beforeMe = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(beforeMe.status, 200);
+
+  // Simulate server restart by reloading state from disk
+  reloadServerStateFromDisk(tempStorePath);
+
+  const afterMe = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(afterMe.status, 200, 'Session token must survive server reload');
+
+  // Logout revokes the persisted session across reloads too
+  const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(logoutRes.status, 200);
+
+  reloadServerStateFromDisk(tempStorePath);
+  const afterLogout = await fetch(`${baseUrl}/api/auth/me`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(afterLogout.status, 401, 'Logged-out session must remain revoked after reload');
 });

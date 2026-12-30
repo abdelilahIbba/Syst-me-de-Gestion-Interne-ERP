@@ -9,6 +9,7 @@ import { db } from '../src/db/index.ts';
 import * as schema from '../src/db/schema.ts';
 import {
   PersistedDatabase,
+  PersistedSession,
   StoredUser,
   createSeedDatabase,
 } from './store.ts';
@@ -142,6 +143,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       accessReqRows,
       reminderRows,
       idemRows,
+      sessionRows,
     ] = await Promise.all([
       db.select().from(schema.roles),
       db.select().from(schema.users),
@@ -166,6 +168,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       db.select().from(schema.accessRequests),
       db.select().from(schema.paymentReminders),
       db.select().from(schema.idempotencyKeys),
+      db.select().from(schema.sessions),
     ]);
 
     const seed = createSeedDatabase(adminPasswordHash);
@@ -255,6 +258,15 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
         },
         {}
       ),
+      sessions: sessionRows
+        .filter((s) => s.expiresAt.getTime() > Date.now())
+        .map((s) => ({
+          tokenHash: s.tokenHash,
+          userId: s.userId,
+          role: s.role,
+          expiresAt: s.expiresAt.getTime(),
+          createdAt: s.createdAt ? s.createdAt.toISOString() : new Date().toISOString(),
+        })),
     };
   } catch (error) {
     throw sanitizeDbError('loadDatabaseFromPostgres', error);
@@ -586,5 +598,66 @@ export async function linkExistingFirebaseUser(
     return null;
   } catch (error) {
     throw sanitizeDbError('linkExistingFirebaseUser', error);
+  }
+}
+
+export async function saveSessionInDb(session: PersistedSession): Promise<void> {
+  try {
+    await db
+      .insert(schema.sessions)
+      .values({
+        tokenHash: session.tokenHash,
+        userId: session.userId,
+        role: session.role,
+        expiresAt: new Date(session.expiresAt),
+        createdAt: session.createdAt ? new Date(session.createdAt) : new Date(),
+      })
+      .onConflictDoUpdate({
+        target: schema.sessions.tokenHash,
+        set: {
+          userId: session.userId,
+          role: session.role,
+          expiresAt: new Date(session.expiresAt),
+        },
+      });
+  } catch (error) {
+    throw sanitizeDbError('saveSessionInDb', error);
+  }
+}
+
+export async function getSessionByTokenHashFromDb(tokenHash: string): Promise<PersistedSession | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(schema.sessions)
+      .where(eq(schema.sessions.tokenHash, tokenHash))
+      .limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      tokenHash: row.tokenHash,
+      userId: row.userId,
+      role: row.role,
+      expiresAt: row.expiresAt.getTime(),
+      createdAt: row.createdAt ? row.createdAt.toISOString() : new Date().toISOString(),
+    };
+  } catch (error) {
+    throw sanitizeDbError('getSessionByTokenHashFromDb', error);
+  }
+}
+
+export async function deleteSessionByTokenHashFromDb(tokenHash: string): Promise<void> {
+  try {
+    await db.delete(schema.sessions).where(eq(schema.sessions.tokenHash, tokenHash));
+  } catch (error) {
+    throw sanitizeDbError('deleteSessionByTokenHashFromDb', error);
+  }
+}
+
+export async function deleteSessionsByUserIdFromDb(userId: string): Promise<void> {
+  try {
+    await db.delete(schema.sessions).where(eq(schema.sessions.userId, userId));
+  } catch (error) {
+    throw sanitizeDbError('deleteSessionsByUserIdFromDb', error);
   }
 }

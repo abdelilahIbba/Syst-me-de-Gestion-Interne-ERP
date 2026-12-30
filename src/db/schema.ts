@@ -383,3 +383,18 @@ export const idempotencyKeys = pgTable(
   },
   (table) => [index('idx_idempotency_keys_scope').on(table.scope)]
 );
+
+export const sessions = pgTable(
+  'sessions',
+  {
+    tokenHash: text('token_hash').primaryKey(),
+    userId: text('user_id').notNull(),
+    role: text('role').notNull().default('employe'),
+    expiresAt: timestamp('expires_at').notNull(),
+    createdAt: timestamp('created_at').defaultNow(),
+  },
+  (table) => [
+    index('idx_sessions_user_id').on(table.userId),
+    index('idx_sessions_expires_at').on(table.expiresAt),
+  ]
+);

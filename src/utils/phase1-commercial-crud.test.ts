@@ -382,3 +382,151 @@ test('Phase 1 RBAC blocks employe role from mutating Clients, Projects, and Cont
   assert.equal((await fetch(`${baseUrl}/api/contracts`, { method: 'POST', headers: empHeaders, body: JSON.stringify({ client_id: 'CLI-001' }) })).status, 403);
   assert.equal((await fetch(`${baseUrl}/api/contracts/CTR-001`, { method: 'DELETE', headers: empHeaders })).status, 403);
 });
+
+test('Phase 1 P0: cancel-extras, cancel-pack, and PUT /api/payments/:id recalculate totals & enforce 404/409', async () => {
+  const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` };
+
+  // 1) cancel-pack returns 404 for unknown contract
+  const missingPack = await fetch(`${baseUrl}/api/actions/cancel-pack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ contractId: 'CTR-DOES-NOT-EXIST', motif: 'Test' }),
+  });
+  assert.equal(missingPack.status, 404);
+
+  // Create and cancel a contract, verify audit log & résilié status
+  const ctrRes = await fetch(`${baseUrl}/api/contracts`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      client_id: 'CLI-001',
+      project_id: 'PRJ-001',
+      type: 'maintenance corrective',
+      date_debut: '2026-01-01',
+      date_fin: '2026-12-31',
+      periodicite: 'mensuelle',
+      montant_ht: 2000,
+      renouvellement_auto: true,
+      preavis_jours: 30,
+      prochaine_facturation: '2026-02-01',
+      sla_description: 'Test SLA',
+      heures_incluses: 5,
+      statut: 'actif',
+    }),
+  });
+  assert.equal(ctrRes.status, 201);
+  const createdCtr = (await ctrRes.json()).data as Contract;
+
+  const cancelPackRes = await fetch(`${baseUrl}/api/actions/cancel-pack`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ contractId: createdCtr.id, motif: 'Fin de contrat test' }),
+  });
+  assert.equal(cancelPackRes.status, 200);
+  const cancelPackJson = await cancelPackRes.json();
+  assert.equal(cancelPackJson.contract.statut, 'résilié');
+
+  // 2) cancel-extras returns 404 for unknown invoice & unknown extra, 409 for paid invoice
+  const missingInv = await fetch(`${baseUrl}/api/actions/cancel-extras`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ invoiceId: 'INV-MISSING', extraId: 'ITEM-1' }),
+  });
+  assert.equal(missingInv.status, 404);
+
+  const paidInv = await fetch(`${baseUrl}/api/actions/cancel-extras`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ invoiceId: 'INV-001', extraId: 'ITEM-001' }),
+  });
+  assert.equal(paidInv.status, 409);
+
+  // Create invoice with 2 items, validate, record partial payment, then cancel one extra
+  const invRes = await fetch(`${baseUrl}/api/invoices`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      type: 'vente',
+      client_id: 'CLI-001',
+      date_emission: '2026-05-01',
+      date_echeance: '2026-05-31',
+      taux_tva: 20,
+      remise: 0,
+      items: [
+        {
+          id: 'EXT-BASE',
+          invoice_id: '',
+          designation: 'Base service',
+          quantite: 1,
+          unite: 'forfait',
+          prix_unitaire_ht: 1000,
+          remise_ligne: 0,
+          total_ligne_ht: 1000,
+        },
+        {
+          id: 'EXT-EXTRA',
+          invoice_id: '',
+          designation: 'Extra support',
+          quantite: 1,
+          unite: 'forfait',
+          prix_unitaire_ht: 500,
+          remise_ligne: 0,
+          total_ligne_ht: 500,
+        },
+      ],
+    }),
+  });
+  assert.equal(invRes.status, 201);
+  const inv = (await invRes.json()).data as Invoice;
+  assert.equal(inv.total_ttc, 1800);
+
+  const valRes = await fetch(`${baseUrl}/api/invoices/${inv.id}/validate`, { method: 'POST', headers });
+  assert.equal(valRes.status, 200);
+
+  const payRes = await fetch(`${baseUrl}/api/payments`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      invoice_id: inv.id,
+      client_id: 'CLI-001',
+      montant: 600,
+      mode: 'virement',
+      reference: 'VIR-EXT-1',
+      banque: 'CIH',
+    }),
+  });
+  assert.equal(payRes.status, 201);
+  const createdPayment = (await payRes.json()).data as Payment;
+
+  const missingExtra = await fetch(`${baseUrl}/api/actions/cancel-extras`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ invoiceId: inv.id, extraId: 'NO-SUCH-EXTRA' }),
+  });
+  assert.equal(missingExtra.status, 404);
+
+  const cancelExtraRes = await fetch(`${baseUrl}/api/actions/cancel-extras`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ invoiceId: inv.id, extraId: 'EXT-EXTRA', motif: 'Remise commerciale' }),
+  });
+  assert.equal(cancelExtraRes.status, 200);
+  const cancelExtraJson = await cancelExtraRes.json();
+  assert.equal(cancelExtraJson.invoice.total_ht, 1000);
+  assert.equal(cancelExtraJson.invoice.montant_tva, 200);
+  assert.equal(cancelExtraJson.invoice.total_ttc, 1200);
+  assert.equal(cancelExtraJson.invoice.reste_a_payer, 600);
+
+  // 3) PUT /api/payments/:id recalculates parent invoice totals when payment statut changes
+  const rejectPayRes = await fetch(`${baseUrl}/api/payments/${createdPayment.id}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({ statut: 'rejeté' }),
+  });
+  assert.equal(rejectPayRes.status, 200);
+  const rejectPayJson = await rejectPayRes.json();
+  assert.equal(rejectPayJson.data.statut, 'rejeté');
+  assert.equal(rejectPayJson.invoice.montant_paye, 0);
+  assert.equal(rejectPayJson.invoice.reste_a_payer, 1200);
+  assert.equal(rejectPayJson.invoice.statut, 'validée');
+});

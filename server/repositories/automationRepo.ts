@@ -193,6 +193,20 @@ export async function deleteInvoiceWithAuditInDb(id: string, auditEntry: AuditLo
   });
 }
 
+export async function upsertContractWithAuditInDb(params: {
+  contract: Contract;
+  auditEntry: AuditLogEntry;
+}): Promise<void> {
+  await db.transaction(async (tx) => {
+    const cRow = toContractRow(params.contract);
+    await tx.insert(schema.contracts).values(cRow).onConflictDoUpdate({
+      target: schema.contracts.id,
+      set: cRow,
+    });
+    await tx.insert(schema.auditLogs).values(toAuditRow(params.auditEntry));
+  });
+}
+
 export async function upsertQuoteWithAuditInDb(params: {
   quote: Quote;
   auditEntries: AuditLogEntry[];

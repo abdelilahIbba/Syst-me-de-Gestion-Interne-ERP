@@ -24,6 +24,7 @@ import {
 } from './src/utils/clientDelete.ts';
 import {
   buildMonthlyPayrollBatch,
+  calculateInvoiceTotals,
   recalculatePayrollRecord,
   round2,
   sanitizeForSheet,
@@ -54,6 +55,7 @@ import {
   COLLECTION_WRITE_PERMISSIONS,
   ErpBusinessState,
   PersistedDatabase,
+  PersistedSession,
   StoredUser,
   createSeedDatabase,
   extractBusinessSnapshot,
@@ -64,9 +66,13 @@ import {
 } from './server/store.ts';
 import { isPostgresConfigured } from './src/db/index.ts';
 import {
+  deleteSessionByTokenHashFromDb,
+  deleteSessionsByUserIdFromDb,
+  getSessionByTokenHashFromDb,
   linkExistingFirebaseUser,
   loadDatabaseFromPostgres,
   saveDatabaseToPostgres,
+  saveSessionInDb,
 } from './server/postgresStore.ts';
 import {
   listClientsFromDb,
@@ -104,6 +110,7 @@ import {
   getIdempotencyKeyInDb,
   upsertInvoiceWithAuditInDb,
   deleteInvoiceWithAuditInDb,
+  upsertContractWithAuditInDb,
   upsertQuoteWithAuditInDb,
   convertQuoteToInvoiceTransactionInDb,
   recordPaymentTransactionInDb,
@@ -222,7 +229,8 @@ export function validateProductionEnv(env: NodeJS.ProcessEnv = process.env): voi
 
 interface SessionRecord {
   userId: string;
-  tokenId: string;
+  role: string;
+  tokenHash: string;
   expiresAt: number;
 }
 
@@ -257,21 +265,77 @@ export function verifyPassword(plainPassword: string, storedHash?: string): bool
   }
 }
 
-// --- Signed Session Tokens (HMAC-SHA256 + server-side revocation map) ---
+// --- Signed Session Tokens (HMAC-SHA256 + persistent session store) ---
+function hashSessionTokenId(tokenId: string): string {
+  return crypto.createHash('sha256').update(tokenId).digest('hex');
+}
+
+function restoreSessionsFromDb(sessions?: PersistedSession[]): Map<string, SessionRecord> {
+  const map = new Map<string, SessionRecord>();
+  const now = Date.now();
+  for (const s of sessions || []) {
+    if (s && s.tokenHash && s.userId && s.expiresAt > now) {
+      map.set(s.tokenHash, {
+        userId: s.userId,
+        role: s.role || 'employe',
+        tokenHash: s.tokenHash,
+        expiresAt: s.expiresAt,
+      });
+    }
+  }
+  return map;
+}
+
 function signTokenPayload(payloadB64: string): string {
   return crypto.createHmac('sha256', SESSION_SECRET).update(payloadB64).digest('base64url');
 }
 
-function issueSessionToken(userId: string): { token: string; tokenId: string; expiresAt: number } {
+async function issueSessionToken(
+  userId: string,
+  role = 'employe'
+): Promise<{ token: string; tokenId: string; expiresAt: number }> {
   const tokenId = crypto.randomUUID();
+  const tokenHash = hashSessionTokenId(tokenId);
   const expiresAt = Date.now() + SESSION_TTL_MS;
   const payloadB64 = Buffer.from(JSON.stringify({ uid: userId, tid: tokenId, exp: expiresAt })).toString('base64url');
   const sig = signTokenPayload(payloadB64);
-  activeSessions.set(tokenId, { userId, tokenId, expiresAt });
+
+  activeSessions.set(tokenHash, { userId, role, tokenHash, expiresAt });
+  const persisted: PersistedSession = {
+    tokenHash,
+    userId,
+    role,
+    expiresAt,
+    createdAt: new Date().toISOString(),
+  };
+  const now = Date.now();
+  db.sessions = [
+    ...(db.sessions || []).filter((s) => s.expiresAt > now && s.tokenHash !== tokenHash),
+    persisted,
+  ];
+  if (usePostgres && !persistOverride) {
+    await saveSessionInDb(persisted);
+  } else if (!usePostgres && !persistOverride) {
+    saveDatabaseToDisk(currentStorePath, db);
+  }
   return { token: `${payloadB64}.${sig}`, tokenId, expiresAt };
 }
 
-function verifySessionToken(token: string): SessionRecord | null {
+async function deleteSessionByHash(tokenHash: string): Promise<void> {
+  activeSessions.delete(tokenHash);
+  db.sessions = (db.sessions || []).filter((s) => s.tokenHash !== tokenHash);
+  if (usePostgres && !persistOverride) {
+    await deleteSessionByTokenHashFromDb(tokenHash).catch(() => undefined);
+  } else if (!usePostgres && !persistOverride) {
+    try {
+      saveDatabaseToDisk(currentStorePath, db);
+    } catch {
+      // ignore disk cleanup error on expired session
+    }
+  }
+}
+
+async function verifySessionToken(token: string): Promise<SessionRecord | null> {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -292,12 +356,25 @@ function verifySessionToken(token: string): SessionRecord | null {
       exp?: number;
     };
     if (!payload.uid || !payload.tid || typeof payload.exp !== 'number') return null;
+    const tokenHash = hashSessionTokenId(payload.tid);
     if (Date.now() > payload.exp) {
-      activeSessions.delete(payload.tid);
+      await deleteSessionByHash(tokenHash);
       return null;
     }
 
-    const session = activeSessions.get(payload.tid);
+    let session = activeSessions.get(tokenHash);
+    if (!session && usePostgres && !persistOverride) {
+      const fromDb = await getSessionByTokenHashFromDb(tokenHash).catch(() => null);
+      if (fromDb && fromDb.expiresAt > Date.now()) {
+        session = {
+          userId: fromDb.userId,
+          role: fromDb.role,
+          tokenHash: fromDb.tokenHash,
+          expiresAt: fromDb.expiresAt,
+        };
+        activeSessions.set(tokenHash, session);
+      }
+    }
     if (!session || session.userId !== payload.uid || Date.now() > session.expiresAt) {
       return null;
     }
@@ -307,10 +384,20 @@ function verifySessionToken(token: string): SessionRecord | null {
   }
 }
 
-function revokeUserSessions(userId: string) {
-  for (const [tokenId, session] of activeSessions.entries()) {
+async function revokeUserSessions(userId: string): Promise<void> {
+  for (const [tokenHash, session] of activeSessions.entries()) {
     if (session.userId === userId) {
-      activeSessions.delete(tokenId);
+      activeSessions.delete(tokenHash);
+    }
+  }
+  db.sessions = (db.sessions || []).filter((s) => s.userId !== userId);
+  if (usePostgres && !persistOverride) {
+    await deleteSessionsByUserIdFromDb(userId).catch(() => undefined);
+  } else if (!usePostgres && !persistOverride) {
+    try {
+      saveDatabaseToDisk(currentStorePath, db);
+    } catch {
+      // ignore
     }
   }
 }
@@ -339,7 +426,7 @@ let db: PersistedDatabase =
   usePostgres || process.env.NODE_ENV === 'production'
     ? createSeedDatabase(getEnvAdminPasswordHash())
     : loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
-let activeSessions = new Map<string, SessionRecord>();
+let activeSessions = restoreSessionsFromDb(db.sessions);
 
 async function ensurePostgresLoaded(): Promise<void> {
   if (!usePostgres || pgInitialized) return;
@@ -347,6 +434,7 @@ async function ensurePostgresLoaded(): Promise<void> {
     pgInitPromise = (async () => {
       try {
         db = await loadDatabaseFromPostgres(getEnvAdminPasswordHash());
+        activeSessions = restoreSessionsFromDb(db.sessions);
         pgInitialized = true;
       } catch (err) {
         pgInitPromise = null;
@@ -492,7 +580,7 @@ export function reloadServerStateFromDisk(storePath?: string) {
     currentStorePath = resolveStorePath(storePath);
   }
   db = loadDatabaseFromDisk(currentStorePath, getEnvAdminPasswordHash());
-  activeSessions = new Map<string, SessionRecord>();
+  activeSessions = restoreSessionsFromDb(db.sessions);
 }
 
 function getPrimarySuperAdmin(): StoredUser | undefined {
@@ -526,17 +614,17 @@ export const requireAuth = async (req: Request, res: Response, next: NextFunctio
   }
 
   // 1) Try local HMAC-SHA256 session token
-  const session = verifySessionToken(token);
+  const session = await verifySessionToken(token);
   if (session) {
     const user = db.users.find((u) => u.id === session.userId);
     if (!user || !user.active) {
-      activeSessions.delete(session.tokenId);
+      await deleteSessionByHash(session.tokenHash);
       return res.status(401).json({
         success: false,
         error: 'Session révoquée ou compte suspendu.',
       });
     }
-    (req as AuthenticatedRequest).auth = { user, tokenId: session.tokenId, token };
+    (req as AuthenticatedRequest).auth = { user, tokenId: session.tokenHash, token };
     return next();
   }
 
@@ -940,7 +1028,7 @@ export async function createExpressApp() {
     });
     if (!saved) return;
 
-    const { token, expiresAt } = issueSessionToken(superAdmin.id);
+    const { token, expiresAt } = await issueSessionToken(superAdmin.id, superAdmin.role);
     const userRole = findRole(superAdmin.role_id || superAdmin.role, db.roles);
 
     return res.status(200).json({
@@ -1028,7 +1116,7 @@ export async function createExpressApp() {
     });
     if (!saved) return;
 
-    const { token, expiresAt } = issueSessionToken(user.id);
+    const { token, expiresAt } = await issueSessionToken(user.id, user.role);
     const userRole = findRole(user.role_id || user.role, db.roles);
 
     return res.json({
@@ -1088,7 +1176,7 @@ export async function createExpressApp() {
         });
         if (!saved) return;
 
-        const { token, expiresAt } = issueSessionToken(linkedUser.id);
+        const { token, expiresAt } = await issueSessionToken(linkedUser.id, linkedUser.role);
         const userRole = findRole(linkedUser.role_id || linkedUser.role, db.roles);
         return res.json({
           success: true,
@@ -1199,10 +1287,10 @@ export async function createExpressApp() {
     }
   });
 
-  app.post('/api/auth/logout', requireAuth, (req, res) => {
+  app.post('/api/auth/logout', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     if (!auth.tokenId.startsWith('fb:')) {
-      activeSessions.delete(auth.tokenId);
+      await deleteSessionByHash(auth.tokenId);
     }
     res.json({ success: true });
   });
@@ -3772,23 +3860,76 @@ export async function createExpressApp() {
     const prev = db.payments[idx];
     const updated: Payment = { ...prev, ...(body as any), id: prev.id, invoice_id: prev.invoice_id, montant: prev.montant };
     const prevPayments = db.payments;
+    const prevInvoices = db.invoices;
     const prevAuditLogs = db.auditLogs;
-    db.payments[idx] = updated;
+
+    db.payments = db.payments.map((p, i) => (i === idx ? updated : p));
+    const invIdx = db.invoices.findIndex((i) => i.id === prev.invoice_id);
+    let updatedInvoice: Invoice | undefined;
+    if (invIdx !== -1) {
+      const parentInv = db.invoices[invIdx];
+      const totalPaid = round2(
+        db.payments
+          .filter((p) => p.invoice_id === prev.invoice_id && p.statut === 'encaissé')
+          .reduce((sum, p) => sum + (Number(p.montant) || 0), 0)
+      );
+      const newReste = round2(Math.max(0, (Number(parentInv.total_ttc) || 0) - totalPaid));
+      const nextStatut: Invoice['statut'] =
+        parentInv.statut === 'annulée'
+          ? 'annulée'
+          : newReste <= 0.01 && totalPaid > 0
+          ? 'payée'
+          : totalPaid > 0
+          ? 'payée partiellement'
+          : 'validée';
+      updatedInvoice = {
+        ...parentInv,
+        montant_paye: totalPaid,
+        reste_a_payer: newReste,
+        statut: nextStatut,
+      };
+      db.invoices[invIdx] = updatedInvoice;
+    }
+
     const auditEntry = appendServerAudit(
       { id: auth.user.id, name: auth.user.name },
       'modifier',
       'Payments',
       prev.id,
       { statut: prev.statut, reference: prev.reference },
-      { statut: updated.statut, reference: updated.reference },
+      {
+        statut: updated.statut,
+        reference: updated.reference,
+        ...(updatedInvoice
+          ? {
+              invoice_id: updatedInvoice.id,
+              montant_paye: updatedInvoice.montant_paye,
+              reste_a_payer: updatedInvoice.reste_a_payer,
+              invoice_statut: updatedInvoice.statut,
+            }
+          : {}),
+      },
       req.ip || 'server'
     );
-    const saved = await persistOrRespondError(res, () => {
+    const rollback = () => {
       db.payments = prevPayments;
+      db.invoices = prevInvoices;
       db.auditLogs = prevAuditLogs;
-    });
+    };
+    const saved = updatedInvoice
+      ? await runDrizzleMutationOrRespondError(
+          res,
+          () =>
+            recordPaymentTransactionInDb({
+              payment: updated,
+              invoice: updatedInvoice!,
+              auditEntry,
+            }),
+          rollback
+        )
+      : await persistOrRespondError(res, rollback);
     if (!saved) return;
-    res.json({ success: true, data: updated });
+    res.json({ success: true, data: updated, ...(updatedInvoice ? { invoice: updatedInvoice } : {}) });
   });
 
   // Rule 5: Overdue invoice reminders (computed from DB dates + persisted sent reminders)
@@ -5414,7 +5555,7 @@ export async function createExpressApp() {
     });
     if (!saved) return;
     if (shouldRevokeSessions) {
-      revokeUserSessions(userId);
+      await revokeUserSessions(userId);
     }
     res.json({ success: true, data: sanitizeUser(updated) });
   });
@@ -5459,7 +5600,7 @@ export async function createExpressApp() {
     });
     if (!saved) return;
     if (userId !== auth.user.id) {
-      revokeUserSessions(userId);
+      await revokeUserSessions(userId);
     }
     res.json({ success: true, data: sanitizeUser(updated) });
   });
@@ -5486,7 +5627,7 @@ export async function createExpressApp() {
       db.users = prevUsers;
     });
     if (!saved) return;
-    revokeUserSessions(userId);
+    await revokeUserSessions(userId);
     res.json({ success: true, message: 'Utilisateur supprimé avec succès.' });
   });
 
@@ -5681,6 +5822,7 @@ export async function createExpressApp() {
 
   // --- WORKFLOW ACTIONS (Persisted) ---
   app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), workflowActionLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const { contractId, motif } = req.body || {};
     if (typeof contractId !== 'string' || !contractId.trim() || contractId.trim().length > 80) {
       return res.status(400).json({ success: false, error: 'Identifiant du contrat invalide.' });
@@ -5690,23 +5832,47 @@ export async function createExpressApp() {
     }
     const cleanId = contractId.trim();
     const targetIdx = db.contracts.findIndex((c) => c.id === cleanId || c.numero_contrat === cleanId);
-    if (targetIdx >= 0) {
-      const prev = db.contracts[targetIdx];
-      db.contracts[targetIdx] = { ...prev, statut: 'résilié' };
-      const saved = await persistOrRespondError(res, () => {
-        db.contracts[targetIdx] = prev;
-      });
-      if (!saved) return;
+    if (targetIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
     }
+
+    const cleanMotif =
+      typeof motif === 'string' && motif.trim() ? motif.trim() : 'Annulation autorisée par rôle habilité';
+    const prev = db.contracts[targetIdx];
+    const updatedContract: Contract = { ...prev, statut: 'résilié' };
+    const prevAuditLogs = db.auditLogs;
+    db.contracts[targetIdx] = updatedContract;
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Contracts',
+      prev.id,
+      { statut: prev.statut },
+      { statut: 'résilié', motif: cleanMotif },
+      req.ip || 'server'
+    );
+
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertContractWithAuditInDb({ contract: updatedContract, auditEntry }),
+      () => {
+        db.contracts[targetIdx] = prev;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
 
     res.json({
       success: true,
       message: `Contrat de maintenance ${cleanId} annulé/résilié avec succès (Workflow Annuler le pack validé).`,
-      motif: typeof motif === 'string' && motif.trim() ? motif.trim() : 'Annulation autorisée par rôle habilité',
+      motif: cleanMotif,
+      contract: updatedContract,
     });
   });
 
   app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), workflowActionLimiter, async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
     const { invoiceId, extraId, motif } = req.body || {};
     if (typeof invoiceId !== 'string' || !invoiceId.trim() || invoiceId.trim().length > 80) {
       return res.status(400).json({ success: false, error: 'Identifiant de facture invalide.' });
@@ -5717,27 +5883,77 @@ export async function createExpressApp() {
     if (motif !== undefined && (typeof motif !== 'string' || motif.length > 500)) {
       return res.status(400).json({ success: false, error: 'Motif invalide (max 500 car.).' });
     }
+
     const cleanInvId = invoiceId.trim();
     const targetIdx = db.invoices.findIndex((i) => i.id === cleanInvId || i.numero === cleanInvId);
-    if (targetIdx >= 0 && Array.isArray(db.invoices[targetIdx].items) && typeof extraId === 'string' && extraId.trim()) {
-      const prev = db.invoices[targetIdx];
-      db.invoices[targetIdx] = {
-        ...prev,
-        items: prev.items!.filter((item) => item.id !== extraId.trim()),
-      };
-      const saved = await persistOrRespondError(res, () => {
-        db.invoices[targetIdx] = prev;
-      });
-      if (!saved) return;
+    if (targetIdx === -1) {
+      return res.status(404).json({ success: false, error: 'Facture introuvable.' });
     }
+
+    const prev = db.invoices[targetIdx];
+    if (prev.statut === 'payée' || prev.statut === 'annulée') {
+      return res.status(409).json({
+        success: false,
+        error: `Impossible d'annuler un extra sur une facture ${prev.statut}.`,
+      });
+    }
+
+    const items = Array.isArray(prev.items) ? prev.items : [];
+    const cleanExtraId = typeof extraId === 'string' ? extraId.trim() : '';
+    if (!cleanExtraId || !items.some((item) => item.id === cleanExtraId)) {
+      return res.status(404).json({ success: false, error: 'Extra introuvable sur cette facture.' });
+    }
+
+    const remainingItems = items.filter((item) => item.id !== cleanExtraId);
+    const totals = calculateInvoiceTotals(remainingItems, prev.remise, prev.taux_tva);
+    const newReste = round2(Math.max(0, totals.totalTtc - (Number(prev.montant_paye) || 0)));
+    const cleanMotif =
+      typeof motif === 'string' && motif.trim()
+        ? motif.trim()
+        : "Suppression d'extra autorisée par caissier ou administrateur";
+
+    const updatedInvoice: Invoice = {
+      ...prev,
+      items: remainingItems,
+      total_ht: totals.totalHt,
+      montant_tva: totals.montantTva,
+      total_ttc: totals.totalTtc,
+      reste_a_payer: newReste,
+    };
+
+    const prevAuditLogs = db.auditLogs;
+    db.invoices[targetIdx] = updatedInvoice;
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'Invoices_Extras',
+      prev.id,
+      { total_ttc: prev.total_ttc, item_count: items.length },
+      {
+        extra_id: cleanExtraId,
+        total_ttc: totals.totalTtc,
+        reste_a_payer: newReste,
+        motif: cleanMotif,
+      },
+      req.ip || 'server'
+    );
+
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertInvoiceWithAuditInDb({ invoice: updatedInvoice, auditEntries: [auditEntry] }),
+      () => {
+        db.invoices[targetIdx] = prev;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
 
     res.json({
       success: true,
-      message: `Extra ${typeof extraId === 'string' && extraId.trim() ? extraId.trim() : 'sélectionné'} de la facture ${cleanInvId} annulé avec succès (Workflow Extras cancellation validé).`,
-      motif:
-        typeof motif === 'string' && motif.trim()
-          ? motif.trim()
-          : "Suppression d'extra autorisée par caissier ou administrateur",
+      message: `Extra ${cleanExtraId} de la facture ${cleanInvId} annulé avec succès (Workflow Extras cancellation validé).`,
+      motif: cleanMotif,
+      invoice: updatedInvoice,
     });
   });
 
