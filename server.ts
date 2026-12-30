@@ -24,7 +24,6 @@ import {
 } from './src/utils/clientDelete.ts';
 import {
   buildMonthlyPayrollBatch,
-  calculateInvoiceTotals,
   recalculatePayrollRecord,
   round2,
   sanitizeForSheet,
@@ -111,7 +110,6 @@ import {
   getIdempotencyKeyInDb,
   upsertInvoiceWithAuditInDb,
   deleteInvoiceWithAuditInDb,
-  upsertContractWithAuditInDb,
   upsertQuoteWithAuditInDb,
   deleteQuoteWithAuditInDb,
   convertQuoteToInvoiceTransactionInDb,
@@ -146,11 +144,8 @@ import {
   computeDashboardKpis,
 } from './server/services/automationService.ts';
 import { dispatchPaymentReminder } from './server/services/notificationService.ts';
-import {
-  resolveSafeUploadFile,
-  resolveUploadsDir,
-  saveUploadedFile,
-} from './server/services/uploadService.ts';
+import { registerUploadsAndAutomationRoutes } from './server/routes/uploadsAndAutomation.ts';
+import { registerWorkflowActionRoutes } from './server/routes/workflowActions.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
@@ -6214,142 +6209,16 @@ export async function createExpressApp() {
     res.json({ success: true, data: updatedRole });
   });
 
+  const routeContext = {
+    getDb: () => db,
+    requireAuth,
+    enforcePermission,
+    appendServerAudit,
+    runDrizzleMutationOrRespondError,
+  };
+
   // --- WORKFLOW ACTIONS (Persisted) ---
-  app.post('/api/actions/cancel-pack', enforcePermission('cancel_pack'), workflowActionLimiter, async (req, res) => {
-    const auth = (req as AuthenticatedRequest).auth!;
-    const { contractId, motif } = req.body || {};
-    if (typeof contractId !== 'string' || !contractId.trim() || contractId.trim().length > 80) {
-      return res.status(400).json({ success: false, error: 'Identifiant du contrat invalide.' });
-    }
-    if (motif !== undefined && (typeof motif !== 'string' || motif.length > 500)) {
-      return res.status(400).json({ success: false, error: 'Motif invalide (max 500 car.).' });
-    }
-    const cleanId = contractId.trim();
-    const targetIdx = db.contracts.findIndex((c) => c.id === cleanId || c.numero_contrat === cleanId);
-    if (targetIdx === -1) {
-      return res.status(404).json({ success: false, error: 'Contrat introuvable.' });
-    }
-
-    const cleanMotif =
-      typeof motif === 'string' && motif.trim() ? motif.trim() : 'Annulation autorisée par rôle habilité';
-    const prev = db.contracts[targetIdx];
-    const updatedContract: Contract = { ...prev, statut: 'résilié' };
-    const prevAuditLogs = db.auditLogs;
-    db.contracts[targetIdx] = updatedContract;
-
-    const auditEntry = appendServerAudit(
-      { id: auth.user.id, name: auth.user.name },
-      'modifier',
-      'Contracts',
-      prev.id,
-      { statut: prev.statut },
-      { statut: 'résilié', motif: cleanMotif },
-      req.ip || 'server'
-    );
-
-    const saved = await runDrizzleMutationOrRespondError(
-      res,
-      () => upsertContractWithAuditInDb({ contract: updatedContract, auditEntry }),
-      () => {
-        db.contracts[targetIdx] = prev;
-        db.auditLogs = prevAuditLogs;
-      }
-    );
-    if (!saved) return;
-
-    res.json({
-      success: true,
-      message: `Contrat de maintenance ${cleanId} annulé/résilié avec succès (Workflow Annuler le pack validé).`,
-      motif: cleanMotif,
-      contract: updatedContract,
-    });
-  });
-
-  app.post('/api/actions/cancel-extras', enforcePermission('cancel_extras'), workflowActionLimiter, async (req, res) => {
-    const auth = (req as AuthenticatedRequest).auth!;
-    const { invoiceId, extraId, motif } = req.body || {};
-    if (typeof invoiceId !== 'string' || !invoiceId.trim() || invoiceId.trim().length > 80) {
-      return res.status(400).json({ success: false, error: 'Identifiant de facture invalide.' });
-    }
-    if (extraId !== undefined && (typeof extraId !== 'string' || extraId.length > 80)) {
-      return res.status(400).json({ success: false, error: 'Identifiant d’extra invalide.' });
-    }
-    if (motif !== undefined && (typeof motif !== 'string' || motif.length > 500)) {
-      return res.status(400).json({ success: false, error: 'Motif invalide (max 500 car.).' });
-    }
-
-    const cleanInvId = invoiceId.trim();
-    const targetIdx = db.invoices.findIndex((i) => i.id === cleanInvId || i.numero === cleanInvId);
-    if (targetIdx === -1) {
-      return res.status(404).json({ success: false, error: 'Facture introuvable.' });
-    }
-
-    const prev = db.invoices[targetIdx];
-    if (prev.statut === 'payée' || prev.statut === 'annulée') {
-      return res.status(409).json({
-        success: false,
-        error: `Impossible d'annuler un extra sur une facture ${prev.statut}.`,
-      });
-    }
-
-    const items = Array.isArray(prev.items) ? prev.items : [];
-    const cleanExtraId = typeof extraId === 'string' ? extraId.trim() : '';
-    if (!cleanExtraId || !items.some((item) => item.id === cleanExtraId)) {
-      return res.status(404).json({ success: false, error: 'Extra introuvable sur cette facture.' });
-    }
-
-    const remainingItems = items.filter((item) => item.id !== cleanExtraId);
-    const totals = calculateInvoiceTotals(remainingItems, prev.remise, prev.taux_tva);
-    const newReste = round2(Math.max(0, totals.totalTtc - (Number(prev.montant_paye) || 0)));
-    const cleanMotif =
-      typeof motif === 'string' && motif.trim()
-        ? motif.trim()
-        : "Suppression d'extra autorisée par caissier ou administrateur";
-
-    const updatedInvoice: Invoice = {
-      ...prev,
-      items: remainingItems,
-      total_ht: totals.totalHt,
-      montant_tva: totals.montantTva,
-      total_ttc: totals.totalTtc,
-      reste_a_payer: newReste,
-    };
-
-    const prevAuditLogs = db.auditLogs;
-    db.invoices[targetIdx] = updatedInvoice;
-
-    const auditEntry = appendServerAudit(
-      { id: auth.user.id, name: auth.user.name },
-      'modifier',
-      'Invoices_Extras',
-      prev.id,
-      { total_ttc: prev.total_ttc, item_count: items.length },
-      {
-        extra_id: cleanExtraId,
-        total_ttc: totals.totalTtc,
-        reste_a_payer: newReste,
-        motif: cleanMotif,
-      },
-      req.ip || 'server'
-    );
-
-    const saved = await runDrizzleMutationOrRespondError(
-      res,
-      () => upsertInvoiceWithAuditInDb({ invoice: updatedInvoice, auditEntries: [auditEntry] }),
-      () => {
-        db.invoices[targetIdx] = prev;
-        db.auditLogs = prevAuditLogs;
-      }
-    );
-    if (!saved) return;
-
-    res.json({
-      success: true,
-      message: `Extra ${cleanExtraId} de la facture ${cleanInvId} annulé avec succès (Workflow Extras cancellation validé).`,
-      motif: cleanMotif,
-      invoice: updatedInvoice,
-    });
-  });
+  registerWorkflowActionRoutes(app, routeContext, workflowActionLimiter);
 
   // --- GOOGLE ACCESS WAITLIST (Admin & Super Admin ONLY) ---
   app.get('/api/access-requests', requireAdminLevel, (req, res) => {
@@ -6675,129 +6544,7 @@ export async function createExpressApp() {
   });
 
   // --- FILE UPLOADS & AUTOMATION JOBS ---
-  app.post('/api/uploads', requireAuth, (req, res) => {
-    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
-    const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
-    if (!mimeType || !dataBase64) {
-      return res.status(400).json({ success: false, error: 'mimeType et dataBase64 sont obligatoires.' });
-    }
-    const result = saveUploadedFile({
-      uploadsDir: resolveUploadsDir(),
-      mimeType,
-      dataBase64,
-    });
-    if (!result.ok) {
-      return res.status(result.status).json({ success: false, error: result.error });
-    }
-    return res.status(201).json({
-      success: true,
-      url: `/api/uploads/${result.filename}`,
-      filename: result.filename,
-      mimeType: result.mimeType,
-      size: result.size,
-    });
-  });
-
-  app.get('/api/uploads/:filename', requireAuth, (req, res) => {
-    const resolved = resolveSafeUploadFile(resolveUploadsDir(), req.params.filename);
-    if (!resolved.ok) {
-      return res.status(resolved.status).json({ success: false, error: resolved.error });
-    }
-    res.setHeader('Content-Type', resolved.mimeType);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', 'inline');
-    return res.sendFile(resolved.filePath);
-  });
-
-  let automationInFlight = false;
-  app.post('/api/automation/run', enforcePermission('manage_settings'), async (req, res) => {
-    const auth = (req as AuthenticatedRequest).auth!;
-    if (automationInFlight) {
-      return res.status(409).json({ success: false, error: 'Une tâche d’automatisation est déjà en cours.' });
-    }
-    automationInFlight = true;
-    try {
-      const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
-      const today =
-        typeof body.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
-          ? body.today.trim()
-          : new Date().toISOString().split('T')[0];
-
-      const usedKeys = new Set<string>(Object.keys(db.idempotencyKeys || {}));
-      const plan = planRecurringBillingBatch({
-        contracts: db.contracts,
-        existingInvoices: db.invoices,
-        clients: db.clients,
-        settings: db.settings,
-        today,
-        usedIdempotencyKeys: usedKeys,
-        idFactory: (idx) => `INV-AUTO-${today.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex')}-${idx}`,
-      });
-
-      if (plan.newInvoices.length > 0) {
-        const prevInvoices = db.invoices;
-        const prevContracts = db.contracts;
-        const prevAuditLogs = db.auditLogs;
-        const prevIdem = db.idempotencyKeys || {};
-
-        db.invoices = [...plan.newInvoices, ...db.invoices];
-        const updatedMap = new Map(plan.updatedContracts.map((c) => [c.id, c]));
-        db.contracts = db.contracts.map((c) => updatedMap.get(c.id) || c);
-        const nextIdem = { ...prevIdem };
-        for (const k of plan.idempotencyKeys) {
-          nextIdem[k.key] = { scope: k.scope, response: k.response, createdAt: new Date().toISOString() };
-        }
-        db.idempotencyKeys = nextIdem;
-
-        const auditEntry = appendServerAudit(
-          { id: auth.user.id, name: auth.user.name },
-          'créer',
-          'Invoices',
-          'AUTOMATION_CRON',
-          null,
-          { today, invoicesCreated: plan.newInvoices.length },
-          req.ip || 'server'
-        );
-
-        const saved = await runDrizzleMutationOrRespondError(
-          res,
-          () =>
-            runRecurringBillingTransactionInDb({
-              invoices: plan.newInvoices,
-              contracts: plan.updatedContracts,
-              auditEntries: [auditEntry],
-              idempotencyEntries: plan.idempotencyKeys,
-            }),
-          () => {
-            db.invoices = prevInvoices;
-            db.contracts = prevContracts;
-            db.auditLogs = prevAuditLogs;
-            db.idempotencyKeys = prevIdem;
-          }
-        );
-        if (!saved) return;
-      }
-
-      const overdue = computeOverdueReminders({
-        invoices: db.invoices,
-        clients: db.clients,
-        reminders: Array.isArray(db.paymentReminders) ? db.paymentReminders : [],
-        settings: db.settings,
-        today,
-      });
-
-      return res.json({
-        success: true,
-        today,
-        recurringInvoicesCreated: plan.newInvoices.length,
-        overdueInvoicesCount: overdue.length,
-        eligibleRemindersCount: overdue.filter((r) => r.eligible_for_reminder).length,
-      });
-    } finally {
-      automationInFlight = false;
-    }
-  });
+  registerUploadsAndAutomationRoutes(app, routeContext);
 
   // Return JSON 404 for unknown API routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
