@@ -7,8 +7,6 @@ services:
       POSTGRES_DB: devnapp_erp
       POSTGRES_USER: devnapp
       POSTGRES_PASSWORD: devnapp_local_password
-    ports:
-      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -26,11 +24,10 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    ports:
-      - "8085:8080"
     environment:
       NODE_ENV: production
       PORT: 8080
+      TRUST_PROXY: "1"
       SQL_HOST: db
       SQL_USER: devnapp
       SQL_PASSWORD: devnapp_local_password
@@ -38,12 +35,27 @@ services:
       SQL_ADMIN_USER: devnapp
       SQL_ADMIN_PASSWORD: devnapp_local_password
       SESSION_SECRET: devnapp_local_docker_session_secret_change_in_prod
-      ALLOWED_ORIGINS: http://localhost:8085,http://127.0.0.1:8085
+      ALLOWED_ORIGINS: https://localhost:8443,https://127.0.0.1:8443
       UPLOADS_DIR: /app/data/uploads
     volumes:
       - uploads_data:/app/data/uploads
     command: ["sh", "-c", "bunx drizzle-kit push --config=src/db/drizzle.config.ts --force && npm start"]
 
+  caddy:
+    image: caddy:2-alpine
+    container_name: devnapp-erp-proxy
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "8443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
 volumes:
   pgdata:
   uploads_data:
+  caddy_data:
+  caddy_config:
