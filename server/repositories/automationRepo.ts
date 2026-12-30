@@ -17,6 +17,7 @@ import type {
   Invoice,
   Payment,
   PaymentReminder,
+  PlanningItem,
   Quote,
   SiteVisit,
 } from '../../src/types/index.ts';
@@ -659,4 +660,70 @@ export async function listEmployeeHistoryFromDb(employeeId: string): Promise<Emp
     .where(eq(schema.employeeHistory.employeeId, employeeId))
     .orderBy(desc(schema.employeeHistory.date));
   return rows.map((r) => r.payload as unknown as EmployeeHistory);
+}
+
+export async function listPlanningItemsFromDb(filter?: {
+  employeeId?: string;
+  date?: string;
+  from?: string;
+  to?: string;
+  statut?: string;
+}): Promise<PlanningItem[]> {
+  const conditions = [];
+  if (filter?.employeeId && filter.employeeId !== 'all') {
+    conditions.push(eq(schema.planningItems.employeeId, filter.employeeId));
+  }
+  if (filter?.date) {
+    conditions.push(eq(schema.planningItems.date, filter.date));
+  }
+  if (filter?.from) {
+    conditions.push(gte(schema.planningItems.date, filter.from));
+  }
+  if (filter?.to) {
+    conditions.push(lte(schema.planningItems.date, filter.to));
+  }
+  if (filter?.statut && filter.statut !== 'all') {
+    conditions.push(eq(schema.planningItems.statut, filter.statut));
+  }
+  const q = db.select().from(schema.planningItems);
+  const rows =
+    conditions.length > 0
+      ? await q.where(and(...conditions)).orderBy(schema.planningItems.date)
+      : await q.orderBy(schema.planningItems.date);
+  return rows.map((r) => r.payload as unknown as PlanningItem);
+}
+
+export async function upsertPlanningItemWithAuditInDb(
+  item: PlanningItem,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const row = {
+      id: item.id,
+      titre: item.titre,
+      date: item.date,
+      employeeId: item.employee_id,
+      clientId: item.client_id || '',
+      projectId: item.project_id || '',
+      statut: item.statut || 'planifié',
+      priorite: item.priorite || 'normale',
+      payload: item as unknown as Record<string, unknown>,
+      updatedAt: new Date(),
+    };
+    await tx.insert(schema.planningItems).values(row).onConflictDoUpdate({
+      target: schema.planningItems.id,
+      set: row,
+    });
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function deletePlanningItemWithAuditInDb(
+  id: string,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.planningItems).where(eq(schema.planningItems.id, id));
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
 }

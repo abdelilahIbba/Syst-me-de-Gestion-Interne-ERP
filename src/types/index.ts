@@ -30,6 +30,7 @@ export type PermissionKey =
   | 'fill_daily_report'
   | 'manage_team_reports'
   | 'manage_site_visits'
+  | 'manage_planning'
   | 'view_reports_exports'
   | 'manage_users'
   | 'manage_roles'
@@ -454,6 +455,28 @@ export interface PaymentReminder {
   message: string;
   statut: 'envoyé' | 'lu' | 'en attente';
   idempotency_key?: string;
+}
+
+export type PlanningType = 'intervention' | 'réunion' | 'livraison' | 'maintenance' | 'tâche';
+export type PlanningStatus = 'planifié' | 'en cours' | 'terminé' | 'annulé';
+export type PlanningPriority = 'basse' | 'normale' | 'haute' | 'urgente';
+
+export interface PlanningItem {
+  id: string;
+  titre: string;
+  description?: string;
+  type: PlanningType;
+  date: string; // YYYY-MM-DD
+  heure_debut: string; // HH:mm
+  heure_fin: string; // HH:mm
+  employee_id: string;
+  client_id?: string;
+  project_id?: string;
+  lieu?: string;
+  priorite: PlanningPriority;
+  statut: PlanningStatus;
+  created_by?: string;
+  created_at?: string;
 }
 
 export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';

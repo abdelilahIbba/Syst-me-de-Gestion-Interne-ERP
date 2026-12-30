@@ -30,6 +30,7 @@ import {
   PaymentReminder,
   Payroll,
   PermissionKey,
+  PlanningItem,
   Project,
   Quote,
   Role,
@@ -144,6 +145,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       reminderRows,
       idemRows,
       sessionRows,
+      planningRows,
     ] = await Promise.all([
       db.select().from(schema.roles),
       db.select().from(schema.users),
@@ -169,6 +171,7 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       db.select().from(schema.paymentReminders),
       db.select().from(schema.idempotencyKeys),
       db.select().from(schema.sessions),
+      db.select().from(schema.planningItems),
     ]);
 
     const seed = createSeedDatabase(adminPasswordHash);
@@ -247,6 +250,9 @@ export async function loadDatabaseFromPostgres(adminPasswordHash?: string): Prom
       paymentReminders: reminderRows
         .map((r) => r.payload as unknown as PaymentReminder)
         .sort((a, b) => (b.date_envoi || '').localeCompare(a.date_envoi || '')),
+      planningItems: planningRows
+        .map((r) => r.payload as unknown as PlanningItem)
+        .sort((a, b) => `${a.date} ${a.heure_debut}`.localeCompare(`${b.date} ${b.heure_debut}`)),
       idempotencyKeys: idemRows.reduce<Record<string, { scope: string; response: Record<string, unknown>; createdAt: string }>>(
         (acc, r) => {
           acc[r.key] = {
@@ -542,6 +548,19 @@ export async function saveDatabaseToPostgres(state: PersistedDatabase): Promise<
         type: r.type,
         statut: r.statut || 'envoyé',
         payload: r as unknown as Record<string, unknown>,
+        updatedAt: new Date(),
+      }));
+
+      await syncTable(schema.planningItems, state.planningItems || [], (p) => ({
+        id: p.id,
+        titre: p.titre,
+        date: p.date,
+        employeeId: p.employee_id,
+        clientId: p.client_id || '',
+        projectId: p.project_id || '',
+        statut: p.statut || 'planifié',
+        priorite: p.priorite || 'normale',
+        payload: p as unknown as Record<string, unknown>,
         updatedAt: new Date(),
       }));
 

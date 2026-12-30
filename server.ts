@@ -146,6 +146,7 @@ import {
 import { dispatchPaymentReminder } from './server/services/notificationService.ts';
 import { registerUploadsAndAutomationRoutes } from './server/routes/uploadsAndAutomation.ts';
 import { registerWorkflowActionRoutes } from './server/routes/workflowActions.ts';
+import { registerPlanningRoutes } from './server/routes/planning.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
@@ -6543,7 +6544,11 @@ export async function createExpressApp() {
     return res.json({ success: true, message: 'Enregistrement supprimé de la liste d’attente.' });
   });
 
-  // --- FILE UPLOADS & AUTOMATION JOBS ---
+  // --- FILE UPLOADS, PLANNING & AUTOMATION JOBS ---
+  registerPlanningRoutes(app, routeContext, {
+    isPostgresActive: () => usePostgres && !persistOverride,
+    generateNextId,
+  });
   registerUploadsAndAutomationRoutes(app, routeContext);
 
   // Return JSON 404 for unknown API routes instead of falling through to SPA HTML

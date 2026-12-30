@@ -20,6 +20,7 @@ import {
   BellRing,
   WalletCards,
   CalendarCheck2,
+  CalendarDays,
   ClipboardList,
   MapPin,
   BarChart3,
@@ -46,6 +47,7 @@ export type NavItemKey =
   | 'daily_report'
   | 'team_reports'
   | 'site_visits'
+  | 'planning'
   | 'reports_exports'
   | 'users_admin'
   | 'settings'
@@ -122,6 +124,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { key: 'daily_report' as NavItemKey, label: t('nav.daily_report'), icon: CalendarCheck2, visible: canSee('daily_report') },
         { key: 'team_reports' as NavItemKey, label: t('nav.team_reports'), icon: ClipboardList, visible: canSee('team_reports') },
         { key: 'site_visits' as NavItemKey, label: t('nav.site_visits'), icon: MapPin, visible: canSee('site_visits') },
+        { key: 'planning' as NavItemKey, label: t('nav.planning'), icon: CalendarDays, visible: canSee('planning') },
         { key: 'reports_exports' as NavItemKey, label: t('nav.reports_exports'), icon: BarChart3, visible: canSee('reports_exports') },
       ],
     },

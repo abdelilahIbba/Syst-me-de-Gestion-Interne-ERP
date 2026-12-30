@@ -21,6 +21,7 @@ import {
   InvoiceItem,
   Payment,
   Payroll,
+  PlanningItem,
   Project,
   Quote,
   SiteVisit,
@@ -312,6 +313,11 @@ interface AppContextType {
   dailyReports: DailyReport[];
   attendanceRecords: AttendanceRecord[];
   siteVisits: SiteVisit[];
+  planningItems: PlanningItem[];
+  reloadPlanningItems: (filter?: { date?: string; from?: string; to?: string; employee_id?: string; statut?: string; type?: string; search?: string }) => Promise<void>;
+  addPlanningItem: (item: Omit<PlanningItem, 'id'>) => Promise<{ success: boolean; error?: string; item?: PlanningItem }>;
+  updatePlanningItem: (id: string, updates: Partial<PlanningItem>) => Promise<{ success: boolean; error?: string; item?: PlanningItem }>;
+  deletePlanningItem: (id: string) => Promise<{ success: boolean; error?: string }>;
   reloadDailyReports: (filter?: { date?: string; from?: string; to?: string; statut?: string; search?: string; departement?: string; employee_id?: string }) => Promise<void>;
   reloadAttendance: (filter?: { date?: string; from?: string; to?: string; status?: string; search?: string; departement?: string; employee_id?: string }) => Promise<void>;
   reloadSiteVisits: (filter?: { date?: string; from?: string; to?: string; statut?: string; resultat?: string; search?: string; departement?: string; client_id?: string }) => Promise<void>;
@@ -412,6 +418,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [dailyReports, setDailyReports] = useState<DailyReport[]>([]);
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [siteVisits, setSiteVisits] = useState<SiteVisit[]>([]);
+  const [planningItems, setPlanningItems] = useState<PlanningItem[]>([]);
 
   const [sheetsSyncStatus, setSheetsSyncStatus] = useState<'synced' | 'syncing' | 'error'>('synced');
   const [sheetsSyncMode, setSheetsSyncMode] = useState<'idle' | 'webhook' | 'local_persisted' | 'error'>('idle');
@@ -557,6 +564,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else {
       setClients([]);
       setClientsError(null);
+    }
+
+    if (hasPermission(roleKey, 'manage_planning', activeRoles)) {
+      try {
+        const planRes = await apiRequest<{ data?: PlanningItem[] }>('/api/planning', { method: 'GET' }, token);
+        if (planRes.ok && Array.isArray(planRes.data.data)) {
+          setPlanningItems(planRes.data.data);
+        }
+      } catch {
+        // non-blocking
+      }
+    } else {
+      setPlanningItems([]);
     }
   };
 
@@ -2375,6 +2395,84 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true };
   };
 
+  const reloadPlanningItems = async (filter?: {
+    date?: string;
+    from?: string;
+    to?: string;
+    employee_id?: string;
+    statut?: string;
+    type?: string;
+    search?: string;
+  }): Promise<void> => {
+    if (!sessionToken) return;
+    const params = new URLSearchParams();
+    if (filter?.date) params.set('date', filter.date);
+    if (filter?.from) params.set('from', filter.from);
+    if (filter?.to) params.set('to', filter.to);
+    if (filter?.employee_id && filter.employee_id !== 'all') params.set('employee_id', filter.employee_id);
+    if (filter?.statut && filter.statut !== 'all') params.set('statut', filter.statut);
+    if (filter?.type && filter.type !== 'all') params.set('type', filter.type);
+    if (filter?.search?.trim()) params.set('search', filter.search.trim());
+    const qs = params.toString();
+    const res = await apiRequest<{ data?: PlanningItem[] }>(
+      `/api/planning${qs ? `?${qs}` : ''}`,
+      { method: 'GET' }
+    );
+    if (res.ok && Array.isArray(res.data.data)) {
+      setPlanningItems(res.data.data);
+    } else if (!res.ok) {
+      setSyncError(res.data.error || 'Impossible de charger le planning.');
+    }
+  };
+
+  const addPlanningItem = async (
+    itemData: Omit<PlanningItem, 'id'>
+  ): Promise<{ success: boolean; error?: string; item?: PlanningItem }> => {
+    const res = await apiRequest<{ data?: PlanningItem }>('/api/planning', {
+      method: 'POST',
+      body: JSON.stringify(itemData),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’ajouter ce créneau au planning.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const created = res.data.data;
+    setPlanningItems((prev) => [created, ...prev.filter((p) => p.id !== created.id)]);
+    return { success: true, item: created };
+  };
+
+  const updatePlanningItem = async (
+    id: string,
+    updates: Partial<PlanningItem>
+  ): Promise<{ success: boolean; error?: string; item?: PlanningItem }> => {
+    const res = await apiRequest<{ data?: PlanningItem }>(`/api/planning/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de modifier ce créneau.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updated = res.data.data;
+    setPlanningItems((prev) => prev.map((p) => (p.id === id ? updated : p)));
+    return { success: true, item: updated };
+  };
+
+  const deletePlanningItem = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/planning/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer ce créneau.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    setPlanningItems((prev) => prev.filter((p) => p.id !== id));
+    return { success: true };
+  };
+
   const syncWithGoogleSheets = async () => {
     setSheetsSyncStatus('syncing');
     setSheetsSyncMessage(null);
@@ -2522,6 +2620,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         dailyReports,
         attendanceRecords,
         siteVisits,
+        planningItems,
+        reloadPlanningItems,
+        addPlanningItem,
+        updatePlanningItem,
+        deletePlanningItem,
         reloadDailyReports,
         reloadAttendance,
         reloadSiteVisits,

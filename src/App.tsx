@@ -23,6 +23,7 @@ const ExpensesView = lazy(() => import('./components/ExpensesView').then((m) => 
 const DailyReportView = lazy(() => import('./components/DailyReportView').then((m) => ({ default: m.DailyReportView })));
 const TeamReportsView = lazy(() => import('./components/TeamReportsView').then((m) => ({ default: m.TeamReportsView })));
 const SiteVisitsView = lazy(() => import('./components/SiteVisitsView').then((m) => ({ default: m.SiteVisitsView })));
+const PlanningView = lazy(() => import('./components/PlanningView').then((m) => ({ default: m.PlanningView })));
 const ReportsExportsView = lazy(() => import('./components/ReportsExportsView').then((m) => ({ default: m.ReportsExportsView })));
 const UsersAdminView = lazy(() => import('./components/UsersAdminView').then((m) => ({ default: m.UsersAdminView })));
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
@@ -48,6 +49,7 @@ const viewTitleKeys: Record<NavItemKey, TranslationKey> = {
   daily_report: 'view.daily_report',
   team_reports: 'view.team_reports',
   site_visits: 'view.site_visits',
+  planning: 'view.planning',
   reports_exports: 'view.reports_exports',
   users_admin: 'view.users_admin',
   settings: 'view.settings',
@@ -68,6 +70,7 @@ const ALL_NAV_TABS: NavItemKey[] = [
   'expenses',
   'team_reports',
   'site_visits',
+  'planning',
   'reports_exports',
   'users_admin',
   'settings',
@@ -214,6 +217,7 @@ function MainLayout() {
                 {currentTab === 'daily_report' && <DailyReportView />}
                 {currentTab === 'team_reports' && <TeamReportsView />}
                 {currentTab === 'site_visits' && <SiteVisitsView />}
+                {currentTab === 'planning' && <PlanningView />}
                 {currentTab === 'reports_exports' && <ReportsExportsView />}
                 {currentTab === 'users_admin' && <UsersAdminView />}
                 {currentTab === 'settings' && <SettingsView />}

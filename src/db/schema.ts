@@ -404,3 +404,24 @@ export const sessions = pgTable(
     index('idx_sessions_expires_at').on(table.expiresAt),
   ]
 );
+
+export const planningItems = pgTable(
+  'planning_items',
+  {
+    id: text('id').primaryKey(),
+    titre: text('titre').notNull(),
+    date: text('date').notNull(),
+    employeeId: text('employee_id').notNull(),
+    clientId: text('client_id').notNull().default(''),
+    projectId: text('project_id').notNull().default(''),
+    statut: text('statut').notNull().default('planifié'),
+    priorite: text('priorite').notNull().default('normale'),
+    payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow(),
+  },
+  (table) => [
+    index('idx_planning_date').on(table.date),
+    index('idx_planning_statut').on(table.statut),
+    index('idx_planning_emp_date').on(table.employeeId, table.date),
+  ]
+);

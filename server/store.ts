@@ -22,6 +22,7 @@ import {
   PaymentReminder,
   Payroll,
   PermissionKey,
+  PlanningItem,
   Project,
   Quote,
   Role,
@@ -96,6 +97,7 @@ export interface PersistedDatabase extends ErpBusinessState {
   roles: Role[];
   accessRequests: AccessRequest[];
   paymentReminders?: PaymentReminder[];
+  planningItems?: PlanningItem[];
   idempotencyKeys?: Record<string, { scope: string; response: Record<string, unknown>; createdAt: string }>;
   sessions?: PersistedSession[];
   adminBootstrapped: boolean;
@@ -140,6 +142,40 @@ export function createSeedDatabase(adminPasswordHash?: string): PersistedDatabas
     roles: deepClone(initialRoles),
     accessRequests: [],
     paymentReminders: [],
+    planningItems: [
+      {
+        id: 'PLN-001',
+        titre: 'Déploiement module stock & formation client',
+        description: 'Mise en production et formation équipe magasin',
+        type: 'intervention',
+        date: '2026-12-30',
+        heure_debut: '09:30',
+        heure_fin: '12:00',
+        employee_id: 'EMP-001',
+        client_id: 'CLI-001',
+        project_id: 'PRJ-001',
+        lieu: 'Casablanca - Siège client',
+        priorite: 'haute',
+        statut: 'planifié',
+        created_by: 'USR-000',
+        created_at: '2026-12-29',
+      },
+      {
+        id: 'PLN-002',
+        titre: 'Point hebdomadaire équipe technique',
+        description: 'Revue des tickets et sprints en cours',
+        type: 'réunion',
+        date: '2026-12-30',
+        heure_debut: '14:30',
+        heure_fin: '16:00',
+        employee_id: 'EMP-005',
+        lieu: 'Bureau DEVNAPP',
+        priorite: 'normale',
+        statut: 'en cours',
+        created_by: 'USR-000',
+        created_at: '2026-12-29',
+      },
+    ],
     idempotencyKeys: {},
     adminBootstrapped: Boolean(adminPasswordHash),
     settings: deepClone(initialSettings),
@@ -191,6 +227,7 @@ export function loadDatabaseFromDisk(
         roles: Array.isArray(parsed.roles) && parsed.roles.length > 0 ? parsed.roles : seed.roles,
         accessRequests: Array.isArray(parsed.accessRequests) ? parsed.accessRequests : [],
         paymentReminders: Array.isArray(parsed.paymentReminders) ? parsed.paymentReminders : [],
+        planningItems: Array.isArray(parsed.planningItems) ? parsed.planningItems : seed.planningItems,
         idempotencyKeys:
           parsed.idempotencyKeys && typeof parsed.idempotencyKeys === 'object' && !Array.isArray(parsed.idempotencyKeys)
             ? parsed.idempotencyKeys
