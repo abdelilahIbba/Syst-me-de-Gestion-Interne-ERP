@@ -11,7 +11,9 @@ import type {
   AuditLogEntry,
   Contract,
   DailyReport,
+  EmployeeHistory,
   Expense,
+  ExpenseCategory,
   Invoice,
   Payment,
   PaymentReminder,
@@ -560,4 +562,101 @@ export async function listAuditLogsFilteredFromDb(filter?: AuditLogFilter): Prom
       ? await q.where(and(...conditions)).orderBy(desc(schema.auditLogs.horodatage))
       : await q.orderBy(desc(schema.auditLogs.horodatage));
   return rows.map((r) => r.payload as unknown as AuditLogEntry);
+}
+
+export async function deleteQuoteWithAuditInDb(id: string, auditEntry: AuditLogEntry): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.quotes).where(eq(schema.quotes.id, id));
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function deletePaymentWithInvoiceAndAuditInDb(params: {
+  paymentId: string;
+  invoice?: Invoice;
+  auditEntry: AuditLogEntry;
+}): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.payments).where(eq(schema.payments.id, params.paymentId));
+    if (params.invoice) {
+      const invRow = toInvoiceRow(params.invoice);
+      await tx.update(schema.invoices).set(invRow).where(eq(schema.invoices.id, params.invoice.id));
+    }
+    await tx.insert(schema.auditLogs).values(toAuditRow(params.auditEntry));
+  });
+}
+
+export async function deleteExpenseWithAuditInDb(id: string, auditEntry: AuditLogEntry): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.expenses).where(eq(schema.expenses.id, id));
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function listExpenseCategoriesFromDb(): Promise<ExpenseCategory[]> {
+  const rows = await db.select().from(schema.expenseCategories);
+  return rows.map((r) => r.payload as unknown as ExpenseCategory);
+}
+
+export async function upsertExpenseCategoryWithAuditInDb(
+  category: ExpenseCategory,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const row = {
+      id: category.id,
+      nom: category.nom,
+      type: category.type || 'variable',
+      payload: category as unknown as Record<string, unknown>,
+      updatedAt: new Date(),
+    };
+    await tx.insert(schema.expenseCategories).values(row).onConflictDoUpdate({
+      target: schema.expenseCategories.id,
+      set: row,
+    });
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function deleteExpenseCategoryWithAuditInDb(
+  id: string,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.expenseCategories).where(eq(schema.expenseCategories.id, id));
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function upsertPaymentReminderWithAuditInDb(
+  reminder: PaymentReminder,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const row = toReminderRow(reminder);
+    await tx.insert(schema.paymentReminders).values(row).onConflictDoUpdate({
+      target: schema.paymentReminders.id,
+      set: row,
+    });
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function deletePaymentReminderWithAuditInDb(
+  id: string,
+  auditEntry: AuditLogEntry
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.delete(schema.paymentReminders).where(eq(schema.paymentReminders.id, id));
+    await tx.insert(schema.auditLogs).values(toAuditRow(auditEntry));
+  });
+}
+
+export async function listEmployeeHistoryFromDb(employeeId: string): Promise<EmployeeHistory[]> {
+  const rows = await db
+    .select()
+    .from(schema.employeeHistory)
+    .where(eq(schema.employeeHistory.employeeId, employeeId))
+    .orderBy(desc(schema.employeeHistory.date));
+  return rows.map((r) => r.payload as unknown as EmployeeHistory);
 }

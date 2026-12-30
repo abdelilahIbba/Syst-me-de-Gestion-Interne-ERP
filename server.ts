@@ -40,6 +40,7 @@ import {
   DailyReport,
   Employee,
   Expense,
+  ExpenseCategory,
   Invoice,
   Payment,
   PaymentReminder,
@@ -112,12 +113,21 @@ import {
   deleteInvoiceWithAuditInDb,
   upsertContractWithAuditInDb,
   upsertQuoteWithAuditInDb,
+  deleteQuoteWithAuditInDb,
   convertQuoteToInvoiceTransactionInDb,
   recordPaymentTransactionInDb,
+  deletePaymentWithInvoiceAndAuditInDb,
   runRecurringBillingTransactionInDb,
   listPaymentRemindersFromDb,
   createPaymentReminderWithAuditInDb,
+  upsertPaymentReminderWithAuditInDb,
+  deletePaymentReminderWithAuditInDb,
   upsertExpenseWithAuditInDb,
+  deleteExpenseWithAuditInDb,
+  listExpenseCategoriesFromDb,
+  upsertExpenseCategoryWithAuditInDb,
+  deleteExpenseCategoryWithAuditInDb,
+  listEmployeeHistoryFromDb,
   validateDailyReportWithExpensesAndAuditInDb,
   validateSiteVisitWithIdempotentExpensesInDb,
   saveSettingsWithAuditInDb,
@@ -135,6 +145,12 @@ import {
   buildExpensesFromDailyReportValidation,
   computeDashboardKpis,
 } from './server/services/automationService.ts';
+import { dispatchPaymentReminder } from './server/services/notificationService.ts';
+import {
+  resolveSafeUploadFile,
+  resolveUploadsDir,
+  saveUploadedFile,
+} from './server/services/uploadService.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import {
   MAX_LOGIN_ATTEMPTS,
@@ -909,10 +925,12 @@ export async function createExpressApp() {
   // Route-scoped JSON payload limits; authenticate before buffering large sync or receipt bodies
   const jsonDefault = express.json({ limit: PAYLOAD_LIMIT_CONFIG.defaultJson });
   const jsonSiteVisit = express.json({ limit: PAYLOAD_LIMIT_CONFIG.siteVisitJson });
+  const jsonUpload = express.json({ limit: '4mb' });
   const jsonSync = express.json({ limit: PAYLOAD_LIMIT_CONFIG.syncJson });
 
   app.use('/api/erp/sync', erpSyncIpLimiter, requireAuth, erpSyncUserLimiter, jsonSync);
   app.use('/api/site-visits', requireAuth, jsonSiteVisit);
+  app.use('/api/uploads', requireAuth, jsonUpload);
   app.use('/api', jsonDefault);
 
   // Safe JSON parsing / payload-size error responses (no internal parser stacks)
@@ -3153,6 +3171,26 @@ export async function createExpressApp() {
     res.json({ success: true, message: 'Employé supprimé.' });
   });
 
+  app.get('/api/employees/:id/history', enforcePermission('manage_employees'), async (req, res) => {
+    const employeeId = req.params.id;
+    const emp = db.employees.find((e) => e.id === employeeId);
+    if (!emp) {
+      return res.status(404).json({ success: false, error: 'Employé introuvable.' });
+    }
+    let rows = db.employeeHistory
+      .filter((h) => h.employee_id === employeeId)
+      .sort((a, b) => (b.date_effet || b.created_at || '').localeCompare(a.date_effet || a.created_at || ''));
+    if (usePostgres && !persistOverride) {
+      try {
+        rows = await listEmployeeHistoryFromDb(employeeId);
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to list employee history: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+      }
+    }
+    res.json({ success: true, data: rows });
+  });
+
   // Payrolls (Paie) — direct Drizzle persistence, workflow locks, comptable totals-only privacy
   app.get('/api/payrolls', enforcePermission('manage_payroll', 'view_reports_exports'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
@@ -3627,7 +3665,40 @@ export async function createExpressApp() {
     res.json({ success: true, data: updated });
   });
 
-  // Rule 1: Quote accepted -> creates draft Invoice with identical lines and VAT (idempotent)
+  app.delete('/api/quotes/:id', enforcePermission('manage_quotes'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.quotes.findIndex((q) => q.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Devis introuvable.' });
+    const target = db.quotes[idx];
+    if (target.statut === 'converti') {
+      return res.status(409).json({
+        success: false,
+        error: 'Impossible de supprimer un devis déjà converti en facture.',
+      });
+    }
+    const prevQuotes = db.quotes;
+    const prevAuditLogs = db.auditLogs;
+    db.quotes = prevQuotes.filter((q) => q.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Quotes',
+      target.id,
+      { numero: target.numero, statut: target.statut, total_ttc: target.total_ttc },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteQuoteWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.quotes = prevQuotes;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Devis supprimé.' });
+  });
   const handleQuoteAcceptConvert = async (req: Request, res: Response) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.quotes.findIndex((q) => q.id === req.params.id);
@@ -3850,6 +3921,34 @@ export async function createExpressApp() {
     res.status(201).json({ success: true, data: plan.payment, invoice: plan.invoice });
   });
 
+  const recalculateInvoiceFromPayments = (invoiceId: string): Invoice | undefined => {
+    const invIdx = db.invoices.findIndex((i) => i.id === invoiceId);
+    if (invIdx === -1) return undefined;
+    const parentInv = db.invoices[invIdx];
+    const totalPaid = round2(
+      db.payments
+        .filter((p) => p.invoice_id === invoiceId && p.statut === 'encaissé')
+        .reduce((sum, p) => sum + (Number(p.montant) || 0), 0)
+    );
+    const newReste = round2(Math.max(0, (Number(parentInv.total_ttc) || 0) - totalPaid));
+    const nextStatut: Invoice['statut'] =
+      parentInv.statut === 'annulée'
+        ? 'annulée'
+        : newReste <= 0.01 && totalPaid > 0
+        ? 'payée'
+        : totalPaid > 0
+        ? 'payée partiellement'
+        : 'validée';
+    const updatedInvoice: Invoice = {
+      ...parentInv,
+      montant_paye: totalPaid,
+      reste_a_payer: newReste,
+      statut: nextStatut,
+    };
+    db.invoices[invIdx] = updatedInvoice;
+    return updatedInvoice;
+  };
+
   app.put('/api/payments/:id', enforcePermission('manage_invoices'), async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const idx = db.payments.findIndex((p) => p.id === req.params.id);
@@ -3864,32 +3963,7 @@ export async function createExpressApp() {
     const prevAuditLogs = db.auditLogs;
 
     db.payments = db.payments.map((p, i) => (i === idx ? updated : p));
-    const invIdx = db.invoices.findIndex((i) => i.id === prev.invoice_id);
-    let updatedInvoice: Invoice | undefined;
-    if (invIdx !== -1) {
-      const parentInv = db.invoices[invIdx];
-      const totalPaid = round2(
-        db.payments
-          .filter((p) => p.invoice_id === prev.invoice_id && p.statut === 'encaissé')
-          .reduce((sum, p) => sum + (Number(p.montant) || 0), 0)
-      );
-      const newReste = round2(Math.max(0, (Number(parentInv.total_ttc) || 0) - totalPaid));
-      const nextStatut: Invoice['statut'] =
-        parentInv.statut === 'annulée'
-          ? 'annulée'
-          : newReste <= 0.01 && totalPaid > 0
-          ? 'payée'
-          : totalPaid > 0
-          ? 'payée partiellement'
-          : 'validée';
-      updatedInvoice = {
-        ...parentInv,
-        montant_paye: totalPaid,
-        reste_a_payer: newReste,
-        statut: nextStatut,
-      };
-      db.invoices[invIdx] = updatedInvoice;
-    }
+    const updatedInvoice = recalculateInvoiceFromPayments(prev.invoice_id);
 
     const auditEntry = appendServerAudit(
       { id: auth.user.id, name: auth.user.name },
@@ -3922,7 +3996,7 @@ export async function createExpressApp() {
           () =>
             recordPaymentTransactionInDb({
               payment: updated,
-              invoice: updatedInvoice!,
+              invoice: updatedInvoice,
               auditEntry,
             }),
           rollback
@@ -3930,6 +4004,57 @@ export async function createExpressApp() {
       : await persistOrRespondError(res, rollback);
     if (!saved) return;
     res.json({ success: true, data: updated, ...(updatedInvoice ? { invoice: updatedInvoice } : {}) });
+  });
+
+  app.delete('/api/payments/:id', enforcePermission('manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.payments.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Paiement introuvable.' });
+    const target = db.payments[idx];
+    const prevPayments = db.payments;
+    const prevInvoices = db.invoices;
+    const prevAuditLogs = db.auditLogs;
+
+    db.payments = prevPayments.filter((p) => p.id !== target.id);
+    const updatedInvoice = recalculateInvoiceFromPayments(target.invoice_id);
+
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Payments',
+      target.id,
+      { invoice_id: target.invoice_id, montant: target.montant, statut: target.statut },
+      updatedInvoice
+        ? {
+            invoice_id: updatedInvoice.id,
+            montant_paye: updatedInvoice.montant_paye,
+            reste_a_payer: updatedInvoice.reste_a_payer,
+            invoice_statut: updatedInvoice.statut,
+          }
+        : null,
+      req.ip || 'server'
+    );
+    const rollback = () => {
+      db.payments = prevPayments;
+      db.invoices = prevInvoices;
+      db.auditLogs = prevAuditLogs;
+    };
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () =>
+        deletePaymentWithInvoiceAndAuditInDb({
+          paymentId: target.id,
+          invoice: updatedInvoice,
+          auditEntry,
+        }),
+      rollback
+    );
+    if (!saved) return;
+    res.json({
+      success: true,
+      message: 'Paiement supprimé.',
+      ...(updatedInvoice ? { invoice: updatedInvoice } : {}),
+    });
   });
 
   // Rule 5: Overdue invoice reminders (computed from DB dates + persisted sent reminders)
@@ -4036,7 +4161,96 @@ export async function createExpressApp() {
       }
     );
     if (!saved) return;
-    res.status(201).json({ success: true, data: reminder });
+
+    const dispatch = await dispatchPaymentReminder({
+      type,
+      destinataire: reminder.destinataire,
+      subject: `Relance facture ${invoice.numero}`,
+      message: reminder.message || `Rappel de paiement pour la facture ${invoice.numero} (${invoice.reste_a_payer} DH).`,
+    });
+
+    res.status(201).json({
+      success: true,
+      data: reminder,
+      deliveryMode: dispatch.deliveryMode,
+      ...(dispatch.provider ? { provider: dispatch.provider } : {}),
+      ...(dispatch.error ? { deliveryError: dispatch.error } : {}),
+    });
+  });
+
+  app.put('/api/reminders/:id', enforcePermission('manage_reminders', 'manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const list = Array.isArray(db.paymentReminders) ? db.paymentReminders : [];
+    const idx = list.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Relance introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const prev = list[idx];
+    const allowedStatuts = ['en attente', 'envoyé', 'lu'] as const;
+    let nextStatut = prev.statut;
+    if (body.statut !== undefined) {
+      if (typeof body.statut !== 'string' || !allowedStatuts.includes(body.statut as any)) {
+        return res.status(400).json({ success: false, error: 'Statut de relance invalide (en attente, envoyé, lu).' });
+      }
+      nextStatut = body.statut as PaymentReminder['statut'];
+    }
+    const updated: PaymentReminder = {
+      ...prev,
+      statut: nextStatut,
+      ...(body.destinataire !== undefined ? { destinataire: sanitizeForSheet(String(body.destinataire)).slice(0, 200) } : {}),
+      ...(body.message !== undefined ? { message: sanitizeForSheet(String(body.message)).slice(0, 2000) } : {}),
+    };
+    const prevReminders = list;
+    const prevAuditLogs = db.auditLogs;
+    db.paymentReminders = list.map((r, i) => (i === idx ? updated : r));
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'PaymentReminders',
+      prev.id,
+      { statut: prev.statut },
+      { statut: updated.statut },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertPaymentReminderWithAuditInDb(updated, auditEntry),
+      () => {
+        db.paymentReminders = prevReminders;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, data: updated });
+  });
+
+  app.delete('/api/reminders/:id', enforcePermission('manage_reminders', 'manage_invoices'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const list = Array.isArray(db.paymentReminders) ? db.paymentReminders : [];
+    const idx = list.findIndex((r) => r.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Relance introuvable.' });
+    const target = list[idx];
+    const prevReminders = list;
+    const prevAuditLogs = db.auditLogs;
+    db.paymentReminders = list.filter((r) => r.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'PaymentReminders',
+      target.id,
+      { invoice_id: target.invoice_id, type: target.type, statut: target.statut },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deletePaymentReminderWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.paymentReminders = prevReminders;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Relance supprimée.' });
   });
 
   // Expenses (Charges) — audit logged & Drizzle persisted
@@ -4163,7 +4377,187 @@ export async function createExpressApp() {
     res.json({ success: true, data: updated });
   });
 
-  // Daily Reports (Rapports journaliers) — strict ownership isolation, Drizzle queries, server-side filters
+  app.delete('/api/expenses/:id', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.expenses.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Charge introuvable.' });
+    const target = db.expenses[idx];
+    if (target.statut === 'validée' || target.payroll_id || target.visit_expense_id) {
+      return res.status(409).json({
+        success: false,
+        error: 'Impossible de supprimer une charge validée ou liée à une paie / un déplacement.',
+      });
+    }
+    const prevExpenses = db.expenses;
+    const prevAuditLogs = db.auditLogs;
+    db.expenses = prevExpenses.filter((e) => e.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'Expenses',
+      target.id,
+      { libelle: target.libelle, montant_ttc: target.montant_ttc, statut: target.statut },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteExpenseWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.expenses = prevExpenses;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Charge supprimée.' });
+  });
+
+  // Expense Categories CRUD
+  app.get('/api/expense-categories', enforcePermission('manage_expenses', 'view_reports_exports'), async (_req, res) => {
+    let categories = db.expenseCategories;
+    if (usePostgres && !persistOverride) {
+      try {
+        categories = await listExpenseCategoriesFromDb();
+        db.expenseCategories = categories;
+      } catch (err) {
+        console.error(`[DEVNAPP Server] Failed to list expense categories: ${sanitizeServerErrorName(err)}`);
+        return res.status(500).json({ success: false, error: GENERIC_PERSIST_ERROR });
+      }
+    }
+    res.json({ success: true, data: categories });
+  });
+
+  app.post('/api/expense-categories', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const nom = typeof body.nom === 'string' ? sanitizeForSheet(body.nom.trim()) : '';
+    const type = body.type === 'fixe' ? 'fixe' : body.type === 'variable' ? 'variable' : '';
+    if (!nom || !type) {
+      return res.status(400).json({ success: false, error: 'nom et type (fixe/variable) sont obligatoires.' });
+    }
+    const requestedId = typeof body.id === 'string' ? body.id.trim() : '';
+    if (requestedId && db.expenseCategories.some((c) => c.id === requestedId)) {
+      return res.status(409).json({ success: false, error: 'Une catégorie avec cet identifiant existe déjà.' });
+    }
+    if (db.expenseCategories.some((c) => c.nom.trim().toLowerCase() === nom.toLowerCase())) {
+      return res.status(409).json({ success: false, error: 'Une catégorie avec ce nom existe déjà.' });
+    }
+    const category: ExpenseCategory = {
+      id: requestedId || generateNextId('CAT', db.expenseCategories.map((c) => c.id)),
+      nom: nom.slice(0, 120),
+      type,
+      ...(typeof body.parent_id === 'string' && body.parent_id.trim() ? { parent_id: body.parent_id.trim() } : {}),
+    };
+    const prevCats = db.expenseCategories;
+    const prevAuditLogs = db.auditLogs;
+    db.expenseCategories = [...db.expenseCategories, category];
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'créer',
+      'ExpenseCategories',
+      category.id,
+      null,
+      { nom: category.nom, type: category.type },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertExpenseCategoryWithAuditInDb(category, auditEntry),
+      () => {
+        db.expenseCategories = prevCats;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.status(201).json({ success: true, data: category });
+  });
+
+  app.put('/api/expense-categories/:id', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.expenseCategories.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Catégorie introuvable.' });
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const prev = db.expenseCategories[idx];
+    const nom = body.nom !== undefined ? sanitizeForSheet(String(body.nom).trim()) : prev.nom;
+    if (!nom) return res.status(400).json({ success: false, error: 'Le nom de catégorie est obligatoire.' });
+    const type =
+      body.type !== undefined
+        ? body.type === 'fixe'
+          ? 'fixe'
+          : body.type === 'variable'
+          ? 'variable'
+          : null
+        : prev.type;
+    if (!type) return res.status(400).json({ success: false, error: 'Type invalide (fixe ou variable).' });
+    if (db.expenseCategories.some((c, i) => i !== idx && c.nom.trim().toLowerCase() === nom.toLowerCase())) {
+      return res.status(409).json({ success: false, error: 'Une autre catégorie porte déjà ce nom.' });
+    }
+    const updated: ExpenseCategory = {
+      ...prev,
+      nom: nom.slice(0, 120),
+      type,
+      ...(body.parent_id !== undefined
+        ? { parent_id: typeof body.parent_id === 'string' && body.parent_id.trim() ? body.parent_id.trim() : undefined }
+        : {}),
+    };
+    const prevCats = db.expenseCategories;
+    const prevAuditLogs = db.auditLogs;
+    db.expenseCategories = db.expenseCategories.map((c, i) => (i === idx ? updated : c));
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'modifier',
+      'ExpenseCategories',
+      prev.id,
+      { nom: prev.nom, type: prev.type },
+      { nom: updated.nom, type: updated.type },
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => upsertExpenseCategoryWithAuditInDb(updated, auditEntry),
+      () => {
+        db.expenseCategories = prevCats;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, data: updated });
+  });
+
+  app.delete('/api/expense-categories/:id', enforcePermission('manage_expenses'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    const idx = db.expenseCategories.findIndex((c) => c.id === req.params.id);
+    if (idx === -1) return res.status(404).json({ success: false, error: 'Catégorie introuvable.' });
+    const target = db.expenseCategories[idx];
+    if (db.expenses.some((e) => e.categorie_id === target.id)) {
+      return res.status(409).json({
+        success: false,
+        error: 'Impossible de supprimer cette catégorie car elle est utilisée par des charges existantes.',
+      });
+    }
+    const prevCats = db.expenseCategories;
+    const prevAuditLogs = db.auditLogs;
+    db.expenseCategories = prevCats.filter((c) => c.id !== target.id);
+    const auditEntry = appendServerAudit(
+      { id: auth.user.id, name: auth.user.name },
+      'supprimer',
+      'ExpenseCategories',
+      target.id,
+      { nom: target.nom, type: target.type },
+      null,
+      req.ip || 'server'
+    );
+    const saved = await runDrizzleMutationOrRespondError(
+      res,
+      () => deleteExpenseCategoryWithAuditInDb(target.id, auditEntry),
+      () => {
+        db.expenseCategories = prevCats;
+        db.auditLogs = prevAuditLogs;
+      }
+    );
+    if (!saved) return;
+    res.json({ success: true, message: 'Catégorie supprimée.' });
+  });
   app.get('/api/daily-reports', requireAuth, async (req, res) => {
     const auth = (req as AuthenticatedRequest).auth!;
     const canSeeAll =
@@ -6280,6 +6674,131 @@ export async function createExpressApp() {
     return res.json({ success: true, message: 'Enregistrement supprimé de la liste d’attente.' });
   });
 
+  // --- FILE UPLOADS & AUTOMATION JOBS ---
+  app.post('/api/uploads', requireAuth, (req, res) => {
+    const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType : '';
+    const dataBase64 = typeof body.dataBase64 === 'string' ? body.dataBase64 : '';
+    if (!mimeType || !dataBase64) {
+      return res.status(400).json({ success: false, error: 'mimeType et dataBase64 sont obligatoires.' });
+    }
+    const result = saveUploadedFile({
+      uploadsDir: resolveUploadsDir(),
+      mimeType,
+      dataBase64,
+    });
+    if (!result.ok) {
+      return res.status(result.status).json({ success: false, error: result.error });
+    }
+    return res.status(201).json({
+      success: true,
+      url: `/api/uploads/${result.filename}`,
+      filename: result.filename,
+      mimeType: result.mimeType,
+      size: result.size,
+    });
+  });
+
+  app.get('/api/uploads/:filename', requireAuth, (req, res) => {
+    const resolved = resolveSafeUploadFile(resolveUploadsDir(), req.params.filename);
+    if (!resolved.ok) {
+      return res.status(resolved.status).json({ success: false, error: resolved.error });
+    }
+    res.setHeader('Content-Type', resolved.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', 'inline');
+    return res.sendFile(resolved.filePath);
+  });
+
+  let automationInFlight = false;
+  app.post('/api/automation/run', enforcePermission('manage_settings'), async (req, res) => {
+    const auth = (req as AuthenticatedRequest).auth!;
+    if (automationInFlight) {
+      return res.status(409).json({ success: false, error: 'Une tâche d’automatisation est déjà en cours.' });
+    }
+    automationInFlight = true;
+    try {
+      const body = stripDangerousKeys((req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {}) as Record<string, unknown>);
+      const today =
+        typeof body.today === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.today.trim())
+          ? body.today.trim()
+          : new Date().toISOString().split('T')[0];
+
+      const usedKeys = new Set<string>(Object.keys(db.idempotencyKeys || {}));
+      const plan = planRecurringBillingBatch({
+        contracts: db.contracts,
+        existingInvoices: db.invoices,
+        clients: db.clients,
+        settings: db.settings,
+        today,
+        usedIdempotencyKeys: usedKeys,
+        idFactory: (idx) => `INV-AUTO-${today.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex')}-${idx}`,
+      });
+
+      if (plan.newInvoices.length > 0) {
+        const prevInvoices = db.invoices;
+        const prevContracts = db.contracts;
+        const prevAuditLogs = db.auditLogs;
+        const prevIdem = db.idempotencyKeys || {};
+
+        db.invoices = [...plan.newInvoices, ...db.invoices];
+        const updatedMap = new Map(plan.updatedContracts.map((c) => [c.id, c]));
+        db.contracts = db.contracts.map((c) => updatedMap.get(c.id) || c);
+        const nextIdem = { ...prevIdem };
+        for (const k of plan.idempotencyKeys) {
+          nextIdem[k.key] = { scope: k.scope, response: k.response, createdAt: new Date().toISOString() };
+        }
+        db.idempotencyKeys = nextIdem;
+
+        const auditEntry = appendServerAudit(
+          { id: auth.user.id, name: auth.user.name },
+          'créer',
+          'Invoices',
+          'AUTOMATION_CRON',
+          null,
+          { today, invoicesCreated: plan.newInvoices.length },
+          req.ip || 'server'
+        );
+
+        const saved = await runDrizzleMutationOrRespondError(
+          res,
+          () =>
+            runRecurringBillingTransactionInDb({
+              invoices: plan.newInvoices,
+              contracts: plan.updatedContracts,
+              auditEntries: [auditEntry],
+              idempotencyEntries: plan.idempotencyKeys,
+            }),
+          () => {
+            db.invoices = prevInvoices;
+            db.contracts = prevContracts;
+            db.auditLogs = prevAuditLogs;
+            db.idempotencyKeys = prevIdem;
+          }
+        );
+        if (!saved) return;
+      }
+
+      const overdue = computeOverdueReminders({
+        invoices: db.invoices,
+        clients: db.clients,
+        reminders: Array.isArray(db.paymentReminders) ? db.paymentReminders : [],
+        settings: db.settings,
+        today,
+      });
+
+      return res.json({
+        success: true,
+        today,
+        recurringInvoicesCreated: plan.newInvoices.length,
+        overdueInvoicesCount: overdue.length,
+        eligibleRemindersCount: overdue.filter((r) => r.eligible_for_reminder).length,
+      });
+    } finally {
+      automationInFlight = false;
+    }
+  });
+
   // Return JSON 404 for unknown API routes instead of falling through to SPA HTML
   app.use('/api', (_req, res) => {
     res.status(404).json({
@@ -6363,6 +6882,55 @@ async function startServer() {
   httpServer.requestTimeout = PAYLOAD_LIMIT_CONFIG.serverRequestTimeoutMs;
   httpServer.headersTimeout = PAYLOAD_LIMIT_CONFIG.serverHeadersTimeoutMs;
   httpServer.keepAliveTimeout = PAYLOAD_LIMIT_CONFIG.serverKeepAliveTimeoutMs;
+
+  if (process.env.ENABLE_AUTOMATION_CRON === 'true') {
+    const intervalMs = Math.max(60_000, Number(process.env.AUTOMATION_CRON_INTERVAL_MS) || 3_600_000);
+    setInterval(() => {
+      const today = new Date().toISOString().split('T')[0];
+      const usedKeys = new Set<string>(Object.keys(db.idempotencyKeys || {}));
+      const plan = planRecurringBillingBatch({
+        contracts: db.contracts,
+        existingInvoices: db.invoices,
+        clients: db.clients,
+        settings: db.settings,
+        today,
+        usedIdempotencyKeys: usedKeys,
+        idFactory: (idx) => `INV-CRON-${today.replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex')}-${idx}`,
+      });
+      if (plan.newInvoices.length > 0) {
+        db.invoices = [...plan.newInvoices, ...db.invoices];
+        const updatedMap = new Map(plan.updatedContracts.map((c) => [c.id, c]));
+        db.contracts = db.contracts.map((c) => updatedMap.get(c.id) || c);
+        for (const k of plan.idempotencyKeys) {
+          db.idempotencyKeys = {
+            ...(db.idempotencyKeys || {}),
+            [k.key]: { scope: k.scope, response: k.response, createdAt: new Date().toISOString() },
+          };
+        }
+        const auditEntry = appendServerAudit(
+          { id: 'SYSTEM', name: 'Automation Scheduler' },
+          'créer',
+          'Invoices',
+          'AUTOMATION_CRON',
+          null,
+          { today, invoicesCreated: plan.newInvoices.length },
+          '127.0.0.1'
+        );
+        if (usePostgres && !persistOverride) {
+          void runRecurringBillingTransactionInDb({
+            invoices: plan.newInvoices,
+            contracts: plan.updatedContracts,
+            auditEntries: [auditEntry],
+            idempotencyEntries: plan.idempotencyKeys,
+          }).catch((err) => {
+            console.error(`[DEVNAPP Cron] Billing tick failed: ${sanitizeServerErrorName(err)}`);
+          });
+        } else {
+          void persistDb().catch(() => undefined);
+        }
+      }
+    }, intervalMs).unref();
+  }
 }
 
 // Only start when executed directly

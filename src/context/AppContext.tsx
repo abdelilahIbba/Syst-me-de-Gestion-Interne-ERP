@@ -160,6 +160,7 @@ interface AppContextType {
     net_a_payer: number;
   } | null;
   reloadEmployees: (filter?: { search?: string; statut?: string; departement?: string }) => Promise<void>;
+  fetchEmployeeHistory: (employeeId: string) => Promise<{ success: boolean; data: EmployeeHistory[]; error?: string }>;
   reloadPayrolls: (filter?: { mois?: string; statut?: string; search?: string; departement?: string }) => Promise<void>;
   addEmployee: (emp: Omit<Employee, 'id'>) => Promise<{ success: boolean; employee?: Employee; error?: string }>;
   updateEmployee: (
@@ -225,7 +226,9 @@ interface AppContextType {
   validateInvoice: (id: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
   createCreditNote: (originInvoiceId: string, amount: number, motif: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
   registerPayment: (payment: Omit<Payment, 'id' | 'statut'>, idempotencyKey?: string) => Promise<{ success: boolean; error?: string; payment?: Payment; invoice?: Invoice }>;
+  deletePayment: (id: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice }>;
   createQuote: (q: Omit<Quote, 'id' | 'numero' | 'statut'>) => Promise<{ success: boolean; error?: string; quote?: Quote }>;
+  deleteQuote: (id: string) => Promise<{ success: boolean; error?: string }>;
   convertQuoteToInvoice: (quoteId: string) => Promise<{ success: boolean; error?: string; invoice?: Invoice; quote?: Quote; alreadyConverted?: boolean }>;
 
   // Reminders & Dashboard KPIs
@@ -265,6 +268,11 @@ interface AppContextType {
     payload: { invoice_id: string; type: 'email' | 'whatsapp'; destinataire?: string; message?: string },
     idempotencyKey?: string
   ) => Promise<{ success: boolean; error?: string; reminder?: any }>;
+  updatePaymentReminder: (
+    id: string,
+    updates: { statut?: 'en attente' | 'envoyé' | 'lu'; destinataire?: string; message?: string }
+  ) => Promise<{ success: boolean; error?: string; reminder?: any }>;
+  deletePaymentReminder: (id: string) => Promise<{ success: boolean; error?: string }>;
   fetchDashboardKpis: (period: 'mois' | 'trimestre' | 'annee') => Promise<{
     success: boolean;
     data?: {
@@ -295,6 +303,10 @@ interface AppContextType {
   expenseCategories: ExpenseCategory[];
   addExpense: (exp: Omit<Expense, 'id'>) => Promise<{ success: boolean; error?: string; expense?: Expense }>;
   validateExpense: (id: string) => Promise<{ success: boolean; error?: string; expense?: Expense }>;
+  deleteExpense: (id: string) => Promise<{ success: boolean; error?: string }>;
+  addExpenseCategory: (cat: Omit<ExpenseCategory, 'id'>) => Promise<{ success: boolean; error?: string; category?: ExpenseCategory }>;
+  updateExpenseCategory: (id: string, updates: Partial<ExpenseCategory>) => Promise<{ success: boolean; error?: string; category?: ExpenseCategory }>;
+  deleteExpenseCategory: (id: string) => Promise<{ success: boolean; error?: string }>;
 
   // Daily Reports, Group Attendance & Site Visits
   dailyReports: DailyReport[];
@@ -1309,6 +1321,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const fetchEmployeeHistory = async (
+    employeeId: string
+  ): Promise<{ success: boolean; data: EmployeeHistory[]; error?: string }> => {
+    const res = await apiRequest<{ data?: EmployeeHistory[] }>(
+      `/api/employees/${encodeURIComponent(employeeId)}/history`,
+      { method: 'GET' }
+    );
+    if (!res.ok || !res.data.success) {
+      return {
+        success: false,
+        data: [],
+        error: res.data.error || 'Impossible de charger l’historique de cet employé.',
+      };
+    }
+    return { success: true, data: Array.isArray(res.data.data) ? res.data.data : [] };
+  };
+
   const reloadPayrolls = async (filter?: {
     mois?: string;
     statut?: string;
@@ -1834,6 +1863,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, payment: newPayment, invoice: updatedInvoice };
   };
 
+  const deletePayment = async (
+    id: string
+  ): Promise<{ success: boolean; error?: string; invoice?: Invoice }> => {
+    const res = await apiRequest<{ invoice?: Invoice }>(`/api/payments/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer ce paiement.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    setPayments((prev) => prev.filter((p) => p.id !== id));
+    const updatedInvoice = res.data.invoice;
+    if (updatedInvoice) {
+      setInvoices((prev) =>
+        prev.map((inv) => (inv.id === updatedInvoice.id ? updatedInvoice : inv))
+      );
+    }
+    return { success: true, invoice: updatedInvoice };
+  };
+
   const createQuote = async (
     quoteData: Omit<Quote, 'id' | 'numero' | 'statut'>
   ): Promise<{ success: boolean; error?: string; quote?: Quote }> => {
@@ -1850,6 +1900,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setQuotes((prev) => [created, ...prev.filter((q) => q.id !== created.id)]);
     if (res.data.counters) setCounters(res.data.counters);
     return { success: true, quote: created };
+  };
+
+  const deleteQuote = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/quotes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer ce devis.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    setQuotes((prev) => prev.filter((q) => q.id !== id));
+    return { success: true };
   };
 
   const convertQuoteToInvoice = async (
@@ -1933,6 +1996,34 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return { success: true, reminder: res.data.data };
   };
 
+  const updatePaymentReminder = async (
+    id: string,
+    updates: { statut?: 'en attente' | 'envoyé' | 'lu'; destinataire?: string; message?: string }
+  ) => {
+    const res = await apiRequest<{ data?: any }>(`/api/reminders/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de mettre à jour cette relance.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    return { success: true, reminder: res.data.data };
+  };
+
+  const deletePaymentReminder = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/reminders/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer cette relance.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    return { success: true };
+  };
+
   const fetchDashboardKpis = async (period: 'mois' | 'trimestre' | 'annee') => {
     const res = await apiRequest<{ data?: any }>(
       `/api/dashboard/kpis?period=${encodeURIComponent(period)}`,
@@ -1982,6 +2073,67 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const updated = res.data.data;
     setExpenses((prev) => prev.map((e) => (e.id === id ? updated : e)));
     return { success: true, expense: updated };
+  };
+
+  const deleteExpense = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/expenses/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer cette dépense.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    setExpenses((prev) => prev.filter((e) => e.id !== id));
+    return { success: true };
+  };
+
+  const addExpenseCategory = async (
+    cat: Omit<ExpenseCategory, 'id'>
+  ): Promise<{ success: boolean; error?: string; category?: ExpenseCategory }> => {
+    const res = await apiRequest<{ data?: ExpenseCategory }>('/api/expense-categories', {
+      method: 'POST',
+      body: JSON.stringify(cat),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible d’ajouter cette catégorie.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const created = res.data.data;
+    setExpenseCategories((prev) => [...prev, created]);
+    return { success: true, category: created };
+  };
+
+  const updateExpenseCategory = async (
+    id: string,
+    updates: Partial<ExpenseCategory>
+  ): Promise<{ success: boolean; error?: string; category?: ExpenseCategory }> => {
+    const res = await apiRequest<{ data?: ExpenseCategory }>(`/api/expense-categories/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(updates),
+    });
+    if (!res.ok || !res.data.success || !res.data.data) {
+      const msg = res.data.error || 'Impossible de modifier cette catégorie.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    const updated = res.data.data;
+    setExpenseCategories((prev) => prev.map((c) => (c.id === id ? updated : c)));
+    return { success: true, category: updated };
+  };
+
+  const deleteExpenseCategory = async (id: string): Promise<{ success: boolean; error?: string }> => {
+    const res = await apiRequest(`/api/expense-categories/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok || !res.data.success) {
+      const msg = res.data.error || 'Impossible de supprimer cette catégorie.';
+      setSyncError(msg);
+      return { success: false, error: msg };
+    }
+    setExpenseCategories((prev) => prev.filter((c) => c.id !== id));
+    return { success: true };
   };
 
   // Daily Reports, Group Attendance & Site Visits (direct REST persistence)
@@ -2314,6 +2466,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         payrolls,
         payrollTotals,
         reloadEmployees,
+        fetchEmployeeHistory,
         reloadPayrolls,
         addEmployee,
         updateEmployee,
@@ -2349,15 +2502,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         validateInvoice,
         createCreditNote,
         registerPayment,
+        deletePayment,
         createQuote,
+        deleteQuote,
         convertQuoteToInvoice,
         fetchReminders,
         logPaymentReminder,
+        updatePaymentReminder,
+        deletePaymentReminder,
         fetchDashboardKpis,
         expenses,
         expenseCategories,
         addExpense,
         validateExpense,
+        deleteExpense,
+        addExpenseCategory,
+        updateExpenseCategory,
+        deleteExpenseCategory,
         dailyReports,
         attendanceRecords,
         siteVisits,
